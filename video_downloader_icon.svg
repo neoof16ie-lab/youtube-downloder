@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Main icon background gradient -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E40AF" />
+      <stop offset="45%" stop-color="#0284C7" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+
+    <!-- Subtle inner highlight border -->
+    <linearGradient id="borderHighlight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.55" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.18" />
+    </linearGradient>
+
+    <!-- Top gloss sheen -->
+    <linearGradient id="topSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- White symbol gradient -->
+    <linearGradient id="symbolGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </linearGradient>
+
+    <!-- Soft drop shadow for the rounded square -->
+    <filter id="appShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#0C4A6E" flood-opacity="0.28" />
+    </filter>
+
+    <!-- Soft drop shadow for foreground symbols -->
+    <filter id="symbolShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#082F49" flood-opacity="0.25" />
+    </filter>
+
+    <!-- Mask to carve clean gap around the download arrow -->
+    <mask id="playCutoutMask">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF" />
+      <!-- Expanded arrow shape in black to mask out play button -->
+      <path d="M 230,204 L 282,174 L 282,272 L 310,272 C 320,272 325,284 318,292 L 266,348 C 260,354 252,354 246,348 L 194,292 C 187,284 192,272 202,272 L 230,272 Z" fill="#000000" />
+    </mask>
+  </defs>
+
+  <!-- Rounded Square App Icon Base -->
+  <g filter="url(#appShadow)">
+    <rect x="36" y="36" width="440" height="440" rx="98" ry="98" fill="url(#bgGrad)" />
+    <!-- Top gloss -->
+    <path d="M 134,36 L 378,36 C 432,36 476,80 476,134 L 476,180 C 370,210 142,210 36,180 L 36,134 C 36,80 80,36 134,36 Z" fill="url(#topSheen)" />
+    <!-- Inner bevel stroke -->
+    <rect x="42" y="42" width="428" height="428" rx="92" ry="92" fill="none" stroke="url(#borderHighlight)" stroke-width="6" />
+  </g>
+
+  <!-- Foreground Symbols -->
+  <g filter="url(#symbolShadow)">
+    <!-- Hollow Rounded Play Button (masked around arrow) -->
+    <path
+      fill="url(#symbolGrad)"
+      fill-rule="evenodd"
+      mask="url(#playCutoutMask)"
+      d="M 196,120
+         L 338,202
+         C 356,212 356,238 338,248
+         L 196,330
+         C 178,340 156,327 156,307
+         L 156,143
+         C 156,123 178,110 196,120 Z
+         M 206,174
+         L 206,276
+         L 294,225 Z"
+    />
+
+    <!-- Download Arrow -->
+    <path
+      fill="url(#symbolGrad)"
+      d="M 238,214
+         L 274,193
+         L 274,282
+         L 299,282
+         C 307,282 311,292 305,298
+         L 262,344
+         C 259,348 253,348 250,344
+         L 207,298
+         C 201,292 205,282 213,282
+         L 238,282 Z"
+    />
+
+    <!-- Bottom Tray Bar -->
+    <rect x="164" y="366" width="184" height="20" rx="10" ry="10" fill="url(#symbolGrad)" />
+  </g>
+</svg>

@@ -29,6 +29,12 @@ app = Flask(__name__, template_folder=str(BASE_DIR))
 # 環境変数設定
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", BASE_DIR / "downloads"))
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+for _leftover in DOWNLOAD_DIR.iterdir():
+    try:
+        if _leftover.is_file() or _leftover.is_symlink():
+            _leftover.unlink()
+    except OSError:
+        pass
 
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*").strip() or "*"
 STORAGE_TO_BASE = "https://storage.to/api"

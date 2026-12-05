@@ -47,11 +47,12 @@ YTDLP_PROXY_DOMAINS = (
 )
 
 _wireproxy_proc: subprocess.Popen | None = None
+_wireproxy_error: str = ""
 
 
 def start_wireproxy_if_configured() -> None:
     """proton.conf または WIREPROXY_CONF がある場合、user-space の wireproxy を自動起動する"""
-    global YTDLP_PROXY, _wireproxy_proc
+    global YTDLP_PROXY, _wireproxy_proc, _wireproxy_error
 
     def normalize_wg_conf(raw: str) -> str:
         val = raw.replace("\\n", "\n").strip()
@@ -72,6 +73,7 @@ def start_wireproxy_if_configured() -> None:
     elif file_conf_path.exists():
         wg_conf = file_conf_path.read_text(encoding="utf-8").strip()
     else:
+        _wireproxy_error = "WIREPROXY_CONF も proton.conf も見つかりません"
         return
 
     if "[Socks5]" not in wg_conf:
@@ -104,6 +106,10 @@ def start_wireproxy_if_configured() -> None:
     _wireproxy_proc = subprocess.Popen([str(wireproxy_bin), "-c", str(runtime_conf)])
     atexit.register(lambda: _wireproxy_proc.terminate() if _wireproxy_proc else None)
     time.sleep(1.5)
+    if _wireproxy_proc.poll() is not None:
+        out = _wireproxy_proc.stdout.read()[:300] if _wireproxy_proc.stdout else ""
+        _wireproxy_error = f"wireproxy exited ({_wireproxy_proc.returncode}): {out}"
+        return
 
     if not YTDLP_PROXY:
         YTDLP_PROXY = "socks5h://127.0.0.1:1080"
@@ -112,6 +118,7 @@ def start_wireproxy_if_configured() -> None:
 try:
     start_wireproxy_if_configured()
 except Exception as boot_exc:
+    _wireproxy_error = str(boot_exc)
     print(f"[boot] wireproxy init failed: {boot_exc}", flush=True)
 
 # 同時実行は必ず1ジョブに制限
@@ -618,10 +625,14 @@ def healthz():
     with process_lock:
         busy = is_busy
     wp_alive = bool(_wireproxy_proc and _wireproxy_proc.poll() is None)
+    wp_err = _wireproxy_error
+    if _wireproxy_proc and _wireproxy_proc.poll() is not None and not wp_err:
+        wp_err = f"wireproxy exited ({_wireproxy_proc.returncode})"
     return jsonify({
         "status": "ok",
         "busy": busy,
         "wireproxy": wp_alive,
+        "wireproxy_error": wp_err,
         "proxy_domains": YTDLP_PROXY_DOMAINS,
     })
 

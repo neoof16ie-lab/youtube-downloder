@@ -9,13 +9,14 @@ Proton VPN の WireGuard .conf を使ってユーザー空間で SOCKS5 プロ�
   2. Altare の環境変数 `WIREPROXY_CONF` に `.conf` ファイルの中身を貼り付ける
 
 Altare の起動コマンド (Startup Command):
-    python start_altare.py
+    /home/container/.venv/bin/python start_altare.py
 """
 
 import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tarfile
 import time
 import urllib.request
@@ -86,6 +87,8 @@ def main() -> None:
     app_target = os.environ.get("GUNICORN_APP", "web:app")
 
     cmd = [
+        sys.executable,
+        "-m",
         "gunicorn",
         app_target,
         "--threads",

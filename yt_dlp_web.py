@@ -2,22 +2,27 @@
 yt-dlp + storage.to 連携 オンライン動画ダウンロード Web アプリ (Docker / Gunicorn 専用)
 
 GitHub Pages などの別ドメインに置いた index.html からも通信できるよう CORS に対応しています。
+Proton VPN などの WireGuard 設定 (proton.conf または WIREPROXY_CONF) がある場合は、
+起動時に自動で wireproxy (socks5h://127.0.0.1:1080) を立ち上げます。
+
 メモリ消費を抑えるため、同時に1人のリクエストのみを受け付けます。
 ダウンロード・storage.to (有効期限7日) へのアップロード・一時ファイル削除・
 メモリ解放 (gc.collect) が完全に終わるまで、他のユーザーからの新規リクエストは 503 で拒否します。
 
 環境変数 (任意):
+    WIREPROXY_CONF       : WireGuard .conf の中身 (設定時は wireproxy を自動起動)
     ALLOWED_ORIGIN       : CORS を許可するフロントエンドのURL (例: https://user.github.io / 未設定時は *)
     STORAGE_TOKEN        : storage.to で発行した実際のAPIトークン (未設定時は匿名アップロード)
     MAX_FILESIZE_MB      : 1ファイルあたりの上限サイズ MB (デフォルト: 500)
     RATE_LIMIT_PER_MIN   : 1IPあたりの1分間リクエスト上限 (デフォルト: 15)
-    YTDLP_PROXY          : yt-dlp 用プロキシURL (例: http://user:pass@host:port / socks5://host:port)
+    YTDLP_PROXY          : yt-dlp 用プロキシURL (wireproxy 自動起動時は socks5h://127.0.0.1:1080)
     YTDLP_PROXY_DOMAINS  : プロキシを適用するドメイン (カンマ区切り、全サイトは * / デフォルト: tver.jp)
 
 起動方法 (Gunicorn / Docker):
-    gunicorn -w 1 --threads 8 -b 0.0.0.0:5000 yt_dlp_web:app
+    gunicorn -w 1 --threads 8 -b 0.0.0.0:5000 web:app
 """
 
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import gc
@@ -25,13 +30,17 @@ import ipaddress
 import mimetypes
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import socket
+import subprocess
+import tarfile
 import threading
 import time
 from typing import Callable
 from urllib.parse import urlparse
+import urllib.request
 import uuid
 
 from flask import Flask, jsonify, make_response, render_template, request
@@ -60,6 +69,62 @@ YTDLP_PROXY = os.environ.get("YTDLP_PROXY", "").strip(" \"'")
 YTDLP_PROXY_DOMAINS = (
     os.environ.get("YTDLP_PROXY_DOMAINS", "").strip(" \"'") or "tver.jp"
 )
+
+_wireproxy_proc: subprocess.Popen | None = None
+
+
+def start_wireproxy_if_configured() -> None:
+    """proton.conf または WIREPROXY_CONF がある場合、user-space の wireproxy を自動起動する"""
+    global YTDLP_PROXY, _wireproxy_proc
+
+    env_conf = os.environ.get("WIREPROXY_CONF", "").strip()
+    file_conf_path = BASE_DIR / "proton.conf"
+    if env_conf:
+        wg_conf = env_conf
+    elif file_conf_path.exists():
+        wg_conf = file_conf_path.read_text(encoding="utf-8").strip()
+    else:
+        return
+
+    if "[Socks5]" not in wg_conf:
+        wg_conf = f"{wg_conf}\n\n[Socks5]\nBindAddress = 127.0.0.1:1080\n"
+
+    runtime_conf = Path("/tmp/wireproxy.conf")
+    runtime_conf.write_text(wg_conf, encoding="utf-8")
+
+    wireproxy_bin = BASE_DIR / "wireproxy"
+    if not wireproxy_bin.exists():
+        machine = platform.machine().lower()
+        arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+        url = f"https://github.com/windtf/wireproxy/releases/latest/download/wireproxy_linux_{arch}.tar.gz"
+        archive_path = Path("/tmp/wireproxy.tar.gz")
+        print(f"[boot] downloading wireproxy ({arch}) from {url}", flush=True)
+        urllib.request.urlretrieve(url, archive_path)
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if member.name.endswith("wireproxy") and member.isfile():
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        wireproxy_bin.write_bytes(src.read())
+                        break
+        archive_path.unlink(missing_ok=True)
+        if not wireproxy_bin.exists():
+            raise RuntimeError("wireproxy binary not found inside downloaded archive")
+        wireproxy_bin.chmod(0o755)
+
+    print("[boot] starting wireproxy on socks5h://127.0.0.1:1080", flush=True)
+    _wireproxy_proc = subprocess.Popen([str(wireproxy_bin), "-c", str(runtime_conf)])
+    atexit.register(lambda: _wireproxy_proc.terminate() if _wireproxy_proc else None)
+    time.sleep(1.5)
+
+    if not YTDLP_PROXY:
+        YTDLP_PROXY = "socks5h://127.0.0.1:1080"
+
+
+try:
+    start_wireproxy_if_configured()
+except Exception as boot_exc:
+    print(f"[boot] wireproxy init failed: {boot_exc}", flush=True)
 
 # 同時実行は必ず1ジョブに制限
 executor = ThreadPoolExecutor(max_workers=1)

@@ -56,15 +56,21 @@ def start_wireproxy_if_configured() -> None:
 
     def normalize_wg_conf(raw: str) -> str:
         val = raw.replace("\\n", "\n").strip()
-        if "\n" not in val:
-            for token in (
-                "[Interface]", "[Peer]", "[Socks5]",
-                "PrivateKey", "Address", "DNS", "MTU",
-                "PublicKey", "AllowedIPs", "Endpoint",
-                "PersistentKeepalive", "PresharedKey", "BindAddress",
-            ):
-                val = re.sub(rf"\s+(?={re.escape(token)}\b)", "\n", val)
-        return val.strip()
+        if "\n" in val:
+            lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            return "\n".join(lines)
+        idx = val.find("[Interface]")
+        if idx != -1:
+            val = val[idx:]
+        for token in (
+            "[Interface]", "[Peer]", "[Socks5]",
+            "PrivateKey", "Address", "DNS", "MTU",
+            "PublicKey", "AllowedIPs", "Endpoint",
+            "PersistentKeepalive", "PresharedKey", "BindAddress",
+        ):
+            val = re.sub(rf"\s+(?={re.escape(token)}(?:\s*=|\s|$))", "\n", val)
+        lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        return "\n".join(lines)
 
     env_conf = os.environ.get("WIREPROXY_CONF", "").strip()
     file_conf_path = BASE_DIR / "proton.conf"
@@ -108,7 +114,8 @@ def start_wireproxy_if_configured() -> None:
     time.sleep(1.5)
     if _wireproxy_proc.poll() is not None:
         out = _wireproxy_proc.stdout.read()[:300] if _wireproxy_proc.stdout else ""
-        _wireproxy_error = f"wireproxy exited ({_wireproxy_proc.returncode}): {out}"
+        keys_found = [ln.split("=")[0].strip() for ln in wg_conf.splitlines() if "=" in ln or ln.startswith("[")]
+        _wireproxy_error = f"wireproxy exited ({_wireproxy_proc.returncode}): {out} | keys={keys_found}"
         return
 
     if not YTDLP_PROXY:

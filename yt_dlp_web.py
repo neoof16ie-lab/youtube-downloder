@@ -53,10 +53,22 @@ def start_wireproxy_if_configured() -> None:
     """proton.conf または WIREPROXY_CONF がある場合、user-space の wireproxy を自動起動する"""
     global YTDLP_PROXY, _wireproxy_proc
 
+    def normalize_wg_conf(raw: str) -> str:
+        val = raw.replace("\\n", "\n").strip()
+        if "\n" not in val:
+            for token in (
+                "[Interface]", "[Peer]", "[Socks5]",
+                "PrivateKey", "Address", "DNS", "MTU",
+                "PublicKey", "AllowedIPs", "Endpoint",
+                "PersistentKeepalive", "PresharedKey", "BindAddress",
+            ):
+                val = re.sub(rf"\s+(?={re.escape(token)}\b)", "\n", val)
+        return val.strip()
+
     env_conf = os.environ.get("WIREPROXY_CONF", "").strip()
     file_conf_path = BASE_DIR / "proton.conf"
     if env_conf:
-        wg_conf = env_conf
+        wg_conf = normalize_wg_conf(env_conf)
     elif file_conf_path.exists():
         wg_conf = file_conf_path.read_text(encoding="utf-8").strip()
     else:
@@ -605,7 +617,13 @@ def index():
 def healthz():
     with process_lock:
         busy = is_busy
-    return jsonify({"status": "ok", "busy": busy})
+    wp_alive = bool(_wireproxy_proc and _wireproxy_proc.poll() is None)
+    return jsonify({
+        "status": "ok",
+        "busy": busy,
+        "wireproxy": wp_alive,
+        "proxy_domains": YTDLP_PROXY_DOMAINS,
+    })
 
 
 @app.post("/api/info")

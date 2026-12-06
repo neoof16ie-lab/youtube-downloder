@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 import urllib.request
 import uuid
 
-from flask import Flask, jsonify, make_response, render_template, request
+from flask import Flask, jsonify, make_response, render_template, request, send_file
 import requests
 import yt_dlp
 
@@ -622,6 +622,25 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
         with process_lock:
             is_busy = False
         print(f"[{tag}] cleanup complete, ready for next request", flush=True)
+
+
+@app.get("/favicon.svg")
+def serve_favicon_svg():
+    svg_path = BASE_DIR / "favicon.svg"
+    if svg_path.exists():
+        return send_file(svg_path, mimetype="image/svg+xml")
+    return make_response("", 204)
+
+
+@app.get("/favicon.ico")
+@app.get("/favicon.png")
+@app.get("/apple-touch-icon.png")
+def serve_favicon():
+    for name in ("favicon.ico", "favicon.png", "icon.png"):
+        icon_path = BASE_DIR / name
+        if icon_path.exists():
+            return send_file(icon_path)
+    return make_response("", 204)
 
 
 @app.get("/")

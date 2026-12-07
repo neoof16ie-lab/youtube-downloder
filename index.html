@@ -4,8 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>yt-dlp オンライン動画ダウンローダー</title>
- <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=2">
-<link rel="alternate icon" type="image/x-icon" href="./favicon.ico?v=2">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=3" />
   <style>
     :root {
       --bg: #0f172a;
@@ -49,7 +48,7 @@
       margin-bottom: 0.75rem;
     }
     h1 { margin: 0 0 0.4rem; font-size: 1.6rem; }
-    .subtitle { margin: 0 0 1.5rem; color: var(--muted); font-size: 0.93rem; }
+    .subtitle { margin: 0 0 1.25rem; color: var(--muted); font-size: 0.93rem; }
     .input-row { display: flex; gap: 0.65rem; flex-wrap: wrap; }
     input[type="url"] {
       flex: 1 1 340px;
@@ -141,6 +140,8 @@
       color: var(--muted);
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
     }
 
     .preview {
@@ -178,6 +179,12 @@
     }
     .btn-download { background: #16a34a; }
     .btn-download:hover:not(:disabled) { background: #15803d; }
+    .btn-cancel {
+      background: #dc2626;
+      padding: 0.45rem 0.9rem;
+      font-size: 0.84rem;
+    }
+    .btn-cancel:hover:not(:disabled) { background: #b91c1c; }
     .footer-note {
       margin-top: 1.25rem;
       text-align: center;
@@ -214,7 +221,10 @@
         </div>
         <div class="progress-meta">
           <span id="progress-label">待機中...</span>
-          <span id="progress-stats"></span>
+          <span style="display: flex; align-items: center; gap: 0.65rem;">
+            <span id="progress-stats"></span>
+            <button id="cancel-btn" class="btn-cancel" type="button">キャンセル</button>
+          </span>
         </div>
       </div>
 
@@ -240,7 +250,7 @@
     </div>
 
     <p class="footer-note">
-      最大ファイルサイズ: {{ max_mb }}MB / 保存先: storage.to（有効期限 7日）<br />
+      最大ファイルサイズ: {{ max_mb }}MB / 保存先: storage.to（有効期限 {{ expiry_days }}日）<br />
       対象サイトの利用規約および著作権法を遵守してご利用ください。
     </p>
   </div>
@@ -260,12 +270,14 @@
     const progressFill = document.getElementById("progress-fill");
     const progressLabel = document.getElementById("progress-label");
     const progressStats = document.getElementById("progress-stats");
+    const cancelBtn = document.getElementById("cancel-btn");
     const previewEl = document.getElementById("preview");
     const thumbEl = document.getElementById("thumb");
     const titleEl = document.getElementById("video-title");
     const metaEl = document.getElementById("video-meta");
 
     let currentUrl = "";
+    let currentJobId = "";
     let pollTimer = null;
 
     function setStatus(msg, type = "info") {
@@ -285,6 +297,15 @@
       if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
       return `${m}:${String(s).padStart(2, "0")}`;
     }
+
+    cancelBtn.addEventListener("click", async () => {
+      if (!currentJobId) return;
+      cancelBtn.disabled = true;
+      progressLabel.textContent = "キャンセル中...";
+      try {
+        await fetch(`/api/cancel/${currentJobId}`, { method: "POST" });
+      } catch (_) {}
+    });
 
     copyBtn.addEventListener("click", async () => {
       if (!shareLink.href) return;
@@ -350,6 +371,9 @@
         if (!res.ok) throw new Error(data.error || "ジョブの作成に失敗しました");
 
         const jobId = data.job_id;
+        currentJobId = jobId;
+        cancelBtn.disabled = false;
+
         pollTimer = setInterval(async () => {
           try {
             const stRes = await fetch(`/api/status/${jobId}`);
@@ -367,10 +391,11 @@
               progressLabel.textContent = "変換・結合処理中...";
               progressStats.textContent = "";
             } else if (st.status === "uploading") {
-              progressLabel.textContent = ` アップロード中 (${(st.progress || 0).toFixed(1)}%)`;
+              progressLabel.textContent = `storage.to へアップロード中 (${(st.progress || 0).toFixed(1)}%)`;
               progressStats.textContent = st.speed || "";
             } else if (st.status === "done") {
               clearInterval(pollTimer);
+              currentJobId = "";
               progressFill.style.width = "100%";
               progressLabel.textContent = "完了";
               progressStats.textContent = "";
@@ -382,8 +407,16 @@
 
               downloadBtn.disabled = false;
               fetchBtn.disabled = false;
+            } else if (st.status === "cancelled") {
+              clearInterval(pollTimer);
+              currentJobId = "";
+              progressWrap.style.display = "none";
+              setStatus("処理をキャンセルしました。", "info");
+              downloadBtn.disabled = false;
+              fetchBtn.disabled = false;
             } else if (st.status === "error") {
               clearInterval(pollTimer);
+              currentJobId = "";
               progressWrap.style.display = "none";
               setStatus(st.error || "処理に失敗しました", "error");
               downloadBtn.disabled = false;
@@ -391,6 +424,7 @@
             }
           } catch (pollErr) {
             clearInterval(pollTimer);
+            currentJobId = "";
             setStatus(pollErr.message, "error");
             downloadBtn.disabled = false;
             fetchBtn.disabled = false;

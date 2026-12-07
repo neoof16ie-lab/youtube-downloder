@@ -505,14 +505,13 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
                 j.status = "processing"
                 j.progress = 99.0
 
-    outtmpl = str(DOWNLOAD_DIR / f"{job_id}_%(title).80s.%(ext)s")
+    outtmpl = str(DOWNLOAD_DIR / f"{job_id}_%(id)s.%(ext)s")
     ydl_opts: dict = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
         "outtmpl": outtmpl,
-        "restrictfilenames": True,
         "max_filesize": MAX_FILESIZE_MB * 1024 * 1024,
         "progress_hooks": [progress_hook],
     }
@@ -561,6 +560,7 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
                 f"[{tag}] selected format={info.get('format')} vcodec={info.get('vcodec')} acodec={info.get('acodec')}",
                 flush=True,
             )
+            video_title = info.get("title") or ""
             prepared = Path(ydl.prepare_filename(info))
         info = None
 
@@ -569,7 +569,11 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
         if not target_path.exists():
             raise FileNotFoundError("ダウンロード後のファイルが見つかりませんでした。")
 
-        clean_name = sanitize_filename(target_path.name.removeprefix(f"{job_id}_"))
+        if video_title:
+            safe_title = sanitize_filename(video_title)[:180]
+            clean_name = f"{safe_title}{target_path.suffix}"
+        else:
+            clean_name = sanitize_filename(target_path.name.removeprefix(f"{job_id}_"))
 
         with jobs_lock:
             job.status = "uploading"
@@ -726,7 +730,7 @@ def start_download():
 
     with process_lock:
         if is_busy:
-            return jsonify({"error": "現在ほかのユーザーが処理中です。完了とメモリ解放までお待ちください。"}), 503
+            return jsonify({"error": "現在ほかのユーザーが処理中です。完了までお待ちください。"}), 503
         is_busy = True
 
     job_id = uuid.uuid4().hex

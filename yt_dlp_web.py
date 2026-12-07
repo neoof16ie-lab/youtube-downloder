@@ -165,10 +165,14 @@ def add_cors_headers(resp):
     return resp
 
 
+class DownloadCancelled(Exception):
+    """ユーザーによるキャンセル時に送出する例外"""
+
+
 @dataclass
 class DownloadJob:
     job_id: str
-    status: str = "queued"  # queued | downloading | processing | uploading | done | error
+    status: str = "queued"  # queued | downloading | processing | uploading | done | cancelled | error
     progress: float = 0.0
     speed: str = ""
     eta: str = ""
@@ -177,6 +181,7 @@ class DownloadJob:
     expires_at: str = ""
     human_size: str = ""
     error: str = ""
+    cancelled: bool = False
     created_at: float = field(default_factory=time.time)
 
 
@@ -362,6 +367,8 @@ def upload_to_storage_to(
         with jobs_lock:
             j = JOBS.get(job_id)
             if j:
+                if j.cancelled:
+                    raise DownloadCancelled("ユーザーによりキャンセルされました。")
                 j.progress = min(99.5, pct)
                 j.speed = f"{mb_per_s:.2f} MB/s"
 
@@ -493,6 +500,8 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
             j = JOBS.get(job_id)
             if not j:
                 return
+            if j.cancelled:
+                raise DownloadCancelled("ユーザーによりキャンセルされました。")
             st = d.get("status")
             if st == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -596,6 +605,11 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
             job.share_url = uploaded.get("url", "")
             job.expires_at = uploaded.get("expires_at", "")
             job.human_size = uploaded.get("human_size", "")
+    except DownloadCancelled:
+        print(f"[{tag}] cancelled by user", flush=True)
+        with jobs_lock:
+            job.status = "cancelled"
+            job.error = "キャンセルされました。"
     except Exception as exc:
         print(f"[{tag}] error: {exc}", flush=True)
         with jobs_lock:
@@ -730,7 +744,7 @@ def start_download():
 
     with process_lock:
         if is_busy:
-            return jsonify({"error": "現在ほかのユーザーが処理中です。完了までお待ちください。"}), 503
+            return jsonify({"error": "現在ほかのユーザーが処理中です。完了とメモリ解放までお待ちください。"}), 503
         is_busy = True
 
     job_id = uuid.uuid4().hex
@@ -745,6 +759,18 @@ def start_download():
         return jsonify({"error": f"ジョブの開始に失敗しました: {exc}"}), 500
 
     return jsonify({"job_id": job_id}), 202
+
+
+@app.post("/api/cancel/<job_id>")
+def cancel_job(job_id: str):
+    with jobs_lock:
+        job = JOBS.get(job_id)
+        if not job:
+            return jsonify({"error": "ジョブが見つかりません。"}), 404
+        if job.status in ("done", "error", "cancelled"):
+            return jsonify({"status": job.status})
+        job.cancelled = True
+        return jsonify({"status": "cancelling"})
 
 
 @app.get("/api/status/<job_id>")

@@ -1,8 +1,40 @@
+"""
+yt-dlp + storage.to 動画ダウンローダー / P2P地震情報モニター / Scratch天気予報 統合バックエンド
+(Docker / Gunicorn 専用・単一ファイル構成)
+
+このファイル (yt_dlp_web.py) と index.html だけで以下の3機能がすべて動作します:
+  1. 動画ダウンローダー (/, /api/info, /api/download, /api/status/<id>, /api/cancel/<id>)
+     - Proton VPN などの WireGuard 設定 (proton.conf または WIREPROXY_CONF) で wireproxy 自動起動
+     - 同時1ジョブ排他制御・storage.to (7日間有効) アップロード・一時ファイル即時削除・gc.collect()
+  2. P2P地震情報・緊急地震速報モニター (/eew, /api/eew)
+     - バックグラウンドで WebSocket (または REST) 常時受信
+  3. Scratch クラウド変数 × Open-Meteo 天気予報 (SCRATCH_PROJECT_ID 設定時に自動起動)
+
+環境変数 (任意):
+    WIREPROXY_CONF       : WireGuard .conf の中身 (設定時は wireproxy を自動起動)
+    ALLOWED_ORIGIN       : CORS を許可するフロントエンドのURL (未設定時は *)
+    STORAGE_TOKEN        : storage.to の個人APIトークン (未設定時は匿名アップロード)
+    MAX_FILESIZE_MB      : 1ファイルあたりの上限サイズ MB (デフォルト: 500)
+    RATE_LIMIT_PER_MIN   : 1IPあたりの1分間リクエスト上限 (デフォルト: 15)
+    YTDLP_PROXY          : yt-dlp 用プロキシURL (wireproxy 自動起動時は socks5h://127.0.0.1:1080)
+    YTDLP_PROXY_DOMAINS  : プロキシを適用するドメイン (全サイトは * / デフォルト: tver.jp)
+    SCRATCH_PROJECT_ID   : Scratch プロジェクト ID (設定時のみ天気予報バックエンドを起動)
+    SCRATCH_USERNAME     : Scratch ユーザー名
+    SCRATCH_SESSION_ID   : Scratch セッションID (Cookie の scratchsessionsid)
+    SCRATCH_PASSWORD     : Scratch パスワード (SCRATCH_SESSION_ID 未設定時に使用)
+    SCRATCH_LAT_VAR      : 緯度を受信するクラウド変数名 (デフォルト: lat)
+    SCRATCH_LON_VAR      : 経度を受信するクラウド変数名 (デフォルト: lon)
+    SCRATCH_WEATHER_VAR  : 天気コードを返すクラウド変数名 (デフォルト: weather)
+    SCRATCH_TEMP_VAR     : 気温を返すクラウド変数名 (デフォルト: temp)
+"""
+
 import atexit
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import gc
 import ipaddress
+import json
 import mimetypes
 import os
 from pathlib import Path
@@ -15,18 +47,22 @@ import tarfile
 import threading
 import time
 from typing import Callable
+import urllib.error
+import urllib.parse
 from urllib.parse import urlparse
 import urllib.request
 import uuid
 
-from flask import Flask, jsonify, make_response, render_template, request, send_file
+from flask import Flask, jsonify, make_response, render_template, render_template_string, request, send_file
 import requests
 import yt_dlp
 
 BASE_DIR = Path(__file__).resolve().parent
 app = Flask(__name__, template_folder=str(BASE_DIR))
 
+# ==============================================================================
 # 環境変数設定
+# ==============================================================================
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", BASE_DIR / "downloads"))
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 for _leftover in DOWNLOAD_DIR.iterdir():
@@ -56,6 +92,9 @@ _wireproxy_proc: subprocess.Popen | None = None
 _wireproxy_error: str = ""
 
 
+# ==============================================================================
+# 1. wireproxy 自動起動 (Proton VPN 等)
+# ==============================================================================
 def start_wireproxy_if_configured() -> None:
     """proton.conf または WIREPROXY_CONF がある場合、user-space の wireproxy を自動起動する"""
     global YTDLP_PROXY, _wireproxy_proc, _wireproxy_error
@@ -83,7 +122,7 @@ def start_wireproxy_if_configured() -> None:
     if env_conf:
         wg_conf = normalize_wg_conf(env_conf)
     elif file_conf_path.exists():
-        wg_conf = file_conf_path.read_text(encoding="utf-8").strip()
+        wg_conf = normalize_wg_conf(file_conf_path.read_text(encoding="utf-8"))
     else:
         _wireproxy_error = "WIREPROXY_CONF も proton.conf も見つかりません"
         return
@@ -115,9 +154,15 @@ def start_wireproxy_if_configured() -> None:
         wireproxy_bin.chmod(0o755)
 
     print("[boot] starting wireproxy on socks5h://127.0.0.1:1080", flush=True)
-    _wireproxy_proc = subprocess.Popen([str(wireproxy_bin), "-c", str(runtime_conf)])
+    _wireproxy_proc = subprocess.Popen(
+        [str(wireproxy_bin), "-c", str(runtime_conf)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
     atexit.register(lambda: _wireproxy_proc.terminate() if _wireproxy_proc else None)
     time.sleep(1.5)
+
     if _wireproxy_proc.poll() is not None:
         out = _wireproxy_proc.stdout.read()[:300] if _wireproxy_proc.stdout else ""
         keys_found = [ln.split("=")[0].strip() for ln in wg_conf.splitlines() if "=" in ln or ln.startswith("[")]
@@ -134,14 +179,396 @@ except Exception as boot_exc:
     _wireproxy_error = str(boot_exc)
     print(f"[boot] wireproxy init failed: {boot_exc}", flush=True)
 
-# 同時実行は必ず1ジョブに制限
+
+# ==============================================================================
+# 2. P2P地震情報・緊急地震速報モニター (/eew, /api/eew)
+# ==============================================================================
+P2P_WS_URL = "wss://api.p2pquake.net/v2/ws"
+P2P_REST_URL = "https://api.p2pquake.net/v2/history?codes=551&codes=556&limit=10"
+EEW_POLL_INTERVAL_SEC = 3
+
+SHINDO_MAP = {
+    -1: "不明",
+    10: "1",
+    20: "2",
+    30: "3",
+    40: "4",
+    45: "5弱",
+    50: "5強",
+    55: "6弱",
+    60: "6強",
+    70: "7",
+}
+
+TSUNAMI_MAP = {
+    "None": "この地震による津波の心配はありません",
+    "Unknown": "津波の有無は不明",
+    "Checking": "津波の有無を調査中",
+    "NonEffective": "若干の海面変動（被害の心配なし）",
+    "Watch": "津波注意報が発表されています",
+    "Warning": "津波警報が発表されています",
+    "MajorWarning": "大津波警報が発表されています",
+}
+
+_eew_lock = threading.Lock()
+_eew_events: deque[dict] = deque(maxlen=30)
+_eew_seen_ids: set[str] = set()
+_eew_started = False
+_eew_running = False
+_eew_mode = "starting"
+
+EEW_HTML = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>緊急地震速報・地震情報モニター</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=3" />
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+      background: #0f172a;
+      color: #f1f5f9;
+      padding: 2rem 1rem;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.25rem; }
+    h1 { margin: 0; font-size: 1.45rem; }
+    .badge { font-size: 0.8rem; color: #93c5fd; background: rgba(59,130,246,0.15); border: 1px solid rgba(59,130,246,0.35); padding: 0.25rem 0.7rem; border-radius: 999px; }
+    .item {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 0.85rem;
+    }
+    .item.eew { border-color: #ef4444; background: rgba(127, 29, 29, 0.35); }
+    .item.high { border-color: #f97316; }
+    .title { font-weight: 700; font-size: 1.05rem; margin-bottom: 0.3rem; }
+    .meta { color: #cbd5e1; font-size: 0.9rem; }
+    .back { color: #60a5fa; text-decoration: none; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>地震情報・緊急地震速報モニター</h1>
+        <a class="back" href="/">← 動画ダウンローダーへ戻る</a>
+      </div>
+      <span id="mode-badge" class="badge">接続中...</span>
+    </div>
+    <div id="list">読み込み中...</div>
+  </div>
+  <script>
+    async function refresh() {
+      try {
+        const res = await fetch("/api/eew");
+        const data = await res.json();
+        document.getElementById("mode-badge").textContent = `${data.mode} / 更新: ${new Date().toLocaleTimeString()}`;
+        const list = document.getElementById("list");
+        if (!data.events.length) {
+          list.innerHTML = "<p>受信済みの地震情報はありません。</p>";
+          return;
+        }
+        list.innerHTML = data.events.map(ev => {
+          const cls = ev.code === 556 && !ev.cancelled ? "item eew" : (ev.max_scale >= 45 ? "item high" : "item");
+          return `<div class="${cls}">
+            <div class="title">${ev.headline}</div>
+            <div class="meta">${ev.detail}</div>
+          </div>`;
+        }).join("");
+      } catch (e) {}
+    }
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>
+"""
+
+
+def _eew_parse_event(item: dict) -> dict | None:
+    code = item.get("code")
+    if code not in (551, 556):
+        return None
+
+    eq = item.get("earthquake", {})
+    hypo = eq.get("hypocenter", {})
+    epi_name = hypo.get("name") or "調査中"
+    mag = hypo.get("magnitude", -1)
+    depth = hypo.get("depth", -1)
+    mag_str = f"M{mag:.1f}" if isinstance(mag, (int, float)) and mag >= 0 else "M不明"
+    depth_str = "ごく浅い" if depth == 0 else (f"{depth}km" if depth > 0 else "不明")
+
+    if code == 556:
+        cancelled = bool(item.get("cancelled", False))
+        origin_time = eq.get("originTime") or item.get("time", "---")
+        areas = item.get("areas", [])
+        max_scale = max([max(int(a.get("scaleTo", 0)), int(a.get("scaleFrom", 0))) for a in areas] or [0])
+        if cancelled:
+            return {
+                "id": item.get("id", ""),
+                "code": 556,
+                "cancelled": True,
+                "time": origin_time,
+                "max_scale": 0,
+                "headline": f"[緊急地震速報 取消] {origin_time}",
+                "detail": "先ほどの緊急地震速報は取り消されました。",
+            }
+        return {
+            "id": item.get("id", ""),
+            "code": 556,
+            "cancelled": False,
+            "time": origin_time,
+            "max_scale": max_scale,
+            "headline": f"緊急地震速報（警報） {origin_time} / {epi_name} 予想最大震度{SHINDO_MAP.get(max_scale, '不明')}",
+            "detail": f"規模: {mag_str} / 深さ: {depth_str}",
+        }
+
+    eq_time = eq.get("time") or item.get("time", "---")
+    max_scale = int(eq.get("maxScale", -1))
+    tsunami = TSUNAMI_MAP.get(eq.get("domesticTsunami", "None"), "情報なし")
+    return {
+        "id": item.get("id", ""),
+        "code": 551,
+        "cancelled": False,
+        "time": eq_time,
+        "max_scale": max_scale,
+        "headline": f"[地震情報] {eq_time} / {epi_name} 最大震度{SHINDO_MAP.get(max_scale, '不明')}",
+        "detail": f"規模: {mag_str} / 深さ: {depth_str} / {tsunami}",
+    }
+
+
+def _eew_record_item(item: dict) -> None:
+    qid = item.get("id")
+    with _eew_lock:
+        if qid and qid in _eew_seen_ids:
+            return
+        parsed = _eew_parse_event(item)
+        if not parsed:
+            return
+        if qid:
+            _eew_seen_ids.add(qid)
+            if len(_eew_seen_ids) > 200:
+                _eew_seen_ids.clear()
+        _eew_events.appendleft(parsed)
+
+
+def _eew_fetch_history() -> list[dict]:
+    req = urllib.request.Request(P2P_REST_URL, headers={"User-Agent": "Altare-EEW-Monitor/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _run_eew_loop() -> None:
+    global _eew_running, _eew_mode
+    try:
+        for item in reversed(_eew_fetch_history()):
+            _eew_record_item(item)
+    except Exception as exc:
+        print(f"[eew] initial history error: {exc}", flush=True)
+
+    try:
+        import websocket  # type: ignore
+
+        _eew_mode = "WebSocket"
+        _eew_running = True
+        print("[eew] starting WebSocket listener", flush=True)
+        while True:
+            ws = websocket.WebSocketApp(
+                P2P_WS_URL,
+                on_message=lambda _ws, msg: _eew_record_item(json.loads(msg)),
+                on_error=lambda _ws, err: print(f"[eew] ws error: {err}", flush=True),
+            )
+            ws.run_forever()
+            time.sleep(5)
+    except ImportError:
+        _eew_mode = "REST Polling"
+        _eew_running = True
+        print("[eew] starting REST polling listener", flush=True)
+        while True:
+            try:
+                for item in reversed(_eew_fetch_history()):
+                    _eew_record_item(item)
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                print(f"[eew] poll error: {exc}", flush=True)
+            time.sleep(EEW_POLL_INTERVAL_SEC)
+
+
+def start_eew_background() -> None:
+    global _eew_started
+    if _eew_started:
+        return
+    _eew_started = True
+    threading.Thread(target=_run_eew_loop, daemon=True).start()
+
+
+# ==============================================================================
+# 3. Scratch クラウド変数 × Open-Meteo 天気予報バックエンド
+# ==============================================================================
+_scratch_started = False
+_scratch_running = False
+_scratch_error = ""
+
+
+def decode_two_digit_rule(raw_value: str | int | float) -> float:
+    s = str(raw_value).strip().split(".")[0]
+    if len(s) < 3 or not s.isdigit():
+        raise ValueError(f"不正な座標コードです: {raw_value}")
+    sign = -1.0 if s[0] == "2" else 1.0
+    int_len = int(s[1])
+    digits = s[2:]
+    if int_len == 0:
+        num_str = f"0.{digits}"
+    elif int_len < len(digits):
+        num_str = f"{digits[:int_len]}.{digits[int_len:]}"
+    else:
+        num_str = digits.ljust(int_len, "0")
+    return sign * float(num_str)
+
+
+def encode_two_digit_rule(value: float, decimals: int = 1) -> str:
+    sign_digit = "2" if value < 0 else "1"
+    formatted = f"{abs(value):.{decimals}f}"
+    int_part, frac_part = formatted.split(".", 1) if "." in formatted else (formatted, "")
+    int_len = min(9, len(int_part))
+    return f"{sign_digit}{int_len}{int_part}{frac_part}"
+
+
+def map_open_meteo_code(wmo_code: int) -> int:
+    if wmo_code in (0, 1):
+        return 1
+    if wmo_code in (2, 3):
+        return 2
+    if wmo_code in (45, 48):
+        return 3
+    if wmo_code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
+        return 4
+    if wmo_code in (71, 73, 75, 77, 85, 86):
+        return 5
+    if wmo_code in (95, 96, 99):
+        return 6
+    return 2
+
+
+def fetch_open_meteo(lat: float, lon: float) -> tuple[int, float]:
+    url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        + urllib.parse.urlencode({
+            "latitude": f"{lat:.6f}",
+            "longitude": f"{lon:.6f}",
+            "current_weather": "true",
+        })
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Scratch-Weather-Backend/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    cw = data["current_weather"]
+    return int(cw["weathercode"]), float(cw["temperature"])
+
+
+def _run_scratch_loop() -> None:
+    global _scratch_running, _scratch_error
+    import scratchattach as sa
+
+    project_id = os.environ.get("SCRATCH_PROJECT_ID", "").strip()
+    username = os.environ.get("SCRATCH_USERNAME", "").strip()
+    session_id = os.environ.get("SCRATCH_SESSION_ID", "").strip()
+    password = os.environ.get("SCRATCH_PASSWORD", "").strip()
+
+    lat_var = os.environ.get("SCRATCH_LAT_VAR", "lat").strip().lstrip("☁ ")
+    lon_var = os.environ.get("SCRATCH_LON_VAR", "lon").strip().lstrip("☁ ")
+    weather_var = os.environ.get("SCRATCH_WEATHER_VAR", "weather").strip().lstrip("☁ ")
+    temp_var = os.environ.get("SCRATCH_TEMP_VAR", "temp").strip().lstrip("☁ ")
+
+    while True:
+        try:
+            if session_id:
+                session = sa.login_by_id(session_id, username=username)
+            elif username and password:
+                session = sa.login(username, password)
+            else:
+                _scratch_error = "SCRATCH_SESSION_ID または SCRATCH_USERNAME/SCRATCH_PASSWORD が未設定です"
+                _scratch_running = False
+                return
+
+            cloud = session.connect_cloud(project_id)
+            events = cloud.events()
+            state: dict[str, float | None] = {"lat": None, "lon": None}
+            lock = threading.Lock()
+
+            @events.event
+            def on_set(activity):
+                var_name = str(getattr(activity, "var", "")).lstrip("☁ ").strip()
+                raw_val = getattr(activity, "value", "")
+                if var_name not in (lat_var, lon_var):
+                    return
+                try:
+                    coord = decode_two_digit_rule(raw_val)
+                except Exception as exc:
+                    print(f"[scratch_weather] decode error ({var_name}={raw_val}): {exc}", flush=True)
+                    return
+
+                with lock:
+                    if var_name == lat_var:
+                        state["lat"] = coord
+                    else:
+                        state["lon"] = coord
+                    lat_v, lon_v = state["lat"], state["lon"]
+
+                if lat_v is None or lon_v is None:
+                    return
+                if not (-90 <= lat_v <= 90 and -180 <= lon_v <= 180):
+                    return
+
+                try:
+                    wmo, temp_c = fetch_open_meteo(lat_v, lon_v)
+                    simple_code = map_open_meteo_code(wmo)
+                    encoded_temp = encode_two_digit_rule(temp_c, decimals=1)
+                    cloud.set_var(weather_var, simple_code)
+                    cloud.set_var(temp_var, encoded_temp)
+                    print(
+                        f"[scratch_weather] ({lat_v}, {lon_v}) -> weather={simple_code}, temp={temp_c}C ({encoded_temp})",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"[scratch_weather] weather/set_var error: {exc}", flush=True)
+
+            _scratch_running = True
+            _scratch_error = ""
+            print(f"[scratch_weather] listening on project {project_id}", flush=True)
+            events.start()
+        except Exception as exc:
+            _scratch_running = False
+            _scratch_error = str(exc)
+            print(f"[scratch_weather] error: {exc} (retrying in 15s)", flush=True)
+            time.sleep(15)
+
+
+def start_scratch_weather_background() -> None:
+    global _scratch_started
+    if _scratch_started or not os.environ.get("SCRATCH_PROJECT_ID", "").strip():
+        return
+    _scratch_started = True
+    threading.Thread(target=_run_scratch_loop, daemon=True).start()
+
+
+# バックグラウンドサービスを起動
+start_eew_background()
+start_scratch_weather_background()
+
+
+# ==============================================================================
+# 4. 動画ダウンローダー (yt-dlp + storage.to)
+# ==============================================================================
 executor = ThreadPoolExecutor(max_workers=1)
 jobs_lock = threading.Lock()
 rate_lock = threading.Lock()
 process_lock = threading.Lock()
 is_busy = False
 
-# 匿名アップロード時に一貫して使うビジタートークン
 DEFAULT_VISITOR_TOKEN = uuid.uuid4().hex
 
 
@@ -172,7 +599,7 @@ class DownloadCancelled(Exception):
 @dataclass
 class DownloadJob:
     job_id: str
-    status: str = "queued"  # queued | downloading | processing | uploading | done | cancelled | error
+    status: str = "queued"
     progress: float = 0.0
     speed: str = ""
     eta: str = ""
@@ -190,8 +617,6 @@ RATE_BUCKETS: dict[str, list[float]] = {}
 
 
 class ProgressFileReader:
-    """Content-Length を維持したままアップロード進捗を計測するためのファイルラッパー"""
-
     def __init__(self, file_obj, total_size: int, callback: Callable[[int], None]):
         self._f = file_obj
         self._total = total_size
@@ -208,8 +633,6 @@ class ProgressFileReader:
 
 
 class ProgressBytesReader:
-    """マルチパートチャンク用の進捗計測ラッパー"""
-
     def __init__(self, data: bytes, callback: Callable[[int], None]):
         self._data = data
         self._pos = 0
@@ -252,7 +675,6 @@ def check_rate_limit(ip: str) -> bool:
 
 
 def is_safe_public_url(url: str) -> tuple[bool, str]:
-    """SSRF対策: http/https かつ パブリックIPに解決されるURLのみ許可する"""
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -285,7 +707,6 @@ def is_safe_public_url(url: str) -> tuple[bool, str]:
 
 
 def apply_proxy_if_needed(ydl_opts: dict, url: str) -> None:
-    """YTDLP_PROXY が設定されている場合、対象ドメイン（デフォルト tver.jp）にプロキシを適用する"""
     if not YTDLP_PROXY:
         return
     if YTDLP_PROXY_DOMAINS == "*":
@@ -326,24 +747,15 @@ def upload_to_storage_to(
     filename: str,
     expiry_days: int = 7,
 ) -> dict:
-    """
-    storage.to REST API (init -> PUT -> confirm -> expiry) でファイルをアップロードする。
-    50MB超のファイルは自動的にマルチパートアップロードを実行する。
-    """
     file_size = file_path.stat().st_size
     content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
     tag = job_id[:8]
     print(f"[{tag}] storage.to init: {filename} ({file_size} bytes)", flush=True)
 
-    # 1. /upload/init
     init_resp = requests.post(
         f"{STORAGE_TO_BASE}/upload/init",
         headers=storage_to_headers(),
-        json={
-            "filename": filename[:255],
-            "content_type": content_type,
-            "size": file_size,
-        },
+        json={"filename": filename[:255], "content_type": content_type, "size": file_size},
         timeout=(15, 30),
     )
     init_data = safe_json(init_resp)
@@ -353,7 +765,6 @@ def upload_to_storage_to(
     r2_key = init_data["r2_key"]
     owner_token = init_data.get("owner_token", "")
     upload_type = init_data.get("type", "single")
-    print(f"[{tag}] storage.to type={upload_type}", flush=True)
 
     uploaded_bytes = 0
     start_time = time.time()
@@ -372,7 +783,6 @@ def upload_to_storage_to(
                 j.progress = min(99.5, pct)
                 j.speed = f"{mb_per_s:.2f} MB/s"
 
-    # 2. PUT bytes to presigned URL(s)
     if upload_type == "single":
         upload_url = init_data["upload_url"]
         with file_path.open("rb") as f:
@@ -413,18 +823,12 @@ def upload_to_storage_to(
             with file_path.open("rb") as f:
                 for part_num in range(1, total_parts + 1):
                     chunk = f.read(part_size)
-                    print(f"[{tag}] uploading part {part_num}/{total_parts}", flush=True)
                     reader = ProgressBytesReader(chunk, on_bytes_sent)
-                    put_resp = requests.put(
-                        part_urls[part_num],
-                        data=reader,
-                        timeout=(15, 180),
-                    )
+                    put_resp = requests.put(part_urls[part_num], data=reader, timeout=(15, 180))
                     del chunk, reader
                     if not put_resp.ok:
                         raise RuntimeError(f"Part {part_num} PUT failed ({put_resp.status_code})")
-                    etag = put_resp.headers.get("ETag", "")
-                    uploaded_parts.append({"partNumber": part_num, "etag": etag})
+                    uploaded_parts.append({"partNumber": part_num, "etag": put_resp.headers.get("ETag", "")})
 
             comp_resp = requests.post(
                 f"{STORAGE_TO_BASE}/upload/complete-multipart",
@@ -449,17 +853,10 @@ def upload_to_storage_to(
     else:
         raise RuntimeError(f"未対応のアップロード方式です: {upload_type}")
 
-    # 3. /upload/confirm
-    print(f"[{tag}] storage.to confirm", flush=True)
     confirm_resp = requests.post(
         f"{STORAGE_TO_BASE}/upload/confirm",
         headers=storage_to_headers(owner_token),
-        json={
-            "filename": filename[:255],
-            "size": file_size,
-            "content_type": content_type,
-            "r2_key": r2_key,
-        },
+        json={"filename": filename[:255], "size": file_size, "content_type": content_type, "r2_key": r2_key},
         timeout=(15, 30),
     )
     confirm_data = safe_json(confirm_resp)
@@ -470,8 +867,6 @@ def upload_to_storage_to(
     file_id = file_info["id"]
     confirm_owner_token = confirm_data.get("owner_token") or owner_token
 
-    # 4. 有効期限を 7 日に設定 (/file/{id}/expiry)
-    print(f"[{tag}] storage.to set expiry={expiry_days}d for {file_id}", flush=True)
     expiry_resp = requests.post(
         f"{STORAGE_TO_BASE}/file/{file_id}/expiry",
         headers=storage_to_headers(confirm_owner_token),
@@ -483,7 +878,6 @@ def upload_to_storage_to(
         if exp_data.get("file", {}).get("expires_at"):
             file_info["expires_at"] = exp_data["file"]["expires_at"]
 
-    print(f"[{tag}] storage.to done: {file_info.get('url')}", flush=True)
     return file_info
 
 
@@ -559,16 +953,8 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
     info = None
     uploaded = None
     try:
-        print(
-            f"[{tag}] yt-dlp start: {url} ({preset}) proxy_applied={bool(ydl_opts.get('proxy'))} domains={YTDLP_PROXY_DOMAINS}",
-            flush=True,
-        )
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            print(
-                f"[{tag}] selected format={info.get('format')} vcodec={info.get('vcodec')} acodec={info.get('acodec')}",
-                flush=True,
-            )
             video_title = info.get("title") or ""
             prepared = Path(ydl.prepare_filename(info))
         info = None
@@ -616,7 +1002,6 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
             job.status = "error"
             job.error = f"処理に失敗しました: {exc}"
     finally:
-        # 1. ローカルの一時ファイルを完全に削除
         for leftover in DOWNLOAD_DIR.glob(f"{job_id}_*"):
             try:
                 leftover.unlink()
@@ -628,7 +1013,6 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
             except OSError:
                 pass
 
-        # 2. 参照を破棄し、ガベージコレクションでメモリを解放
         del info, uploaded, target_path
         with jobs_lock:
             old_ids = [jid for jid in JOBS if jid != job_id]
@@ -636,12 +1020,13 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
                 JOBS.pop(jid, None)
         gc.collect()
 
-        # 3. メモリ解放が終わってから次のユーザーのリクエストを受け付ける
         with process_lock:
             is_busy = False
-        print(f"[{tag}] cleanup complete, ready for next request", flush=True)
 
 
+# ==============================================================================
+# 5. ルーティング
+# ==============================================================================
 @app.get("/favicon.svg")
 def serve_favicon_svg():
     svg_path = BASE_DIR / "favicon.svg"
@@ -670,6 +1055,18 @@ def index():
     )
 
 
+@app.get("/eew")
+def eew_page():
+    return render_template_string(EEW_HTML)
+
+
+@app.get("/api/eew")
+def eew_api():
+    with _eew_lock:
+        items = list(_eew_events)
+    return jsonify({"mode": _eew_mode, "running": _eew_running, "events": items})
+
+
 @app.get("/healthz")
 def healthz():
     with process_lock:
@@ -684,6 +1081,12 @@ def healthz():
         "wireproxy": wp_alive,
         "wireproxy_error": wp_err,
         "proxy_domains": YTDLP_PROXY_DOMAINS,
+        "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
+        "scratch_weather": {
+            "enabled": bool(os.environ.get("SCRATCH_PROJECT_ID", "").strip()),
+            "running": _scratch_running,
+            "error": _scratch_error,
+        },
     })
 
 
@@ -710,7 +1113,6 @@ def get_video_info():
         "socket_timeout": 30,
     }
     apply_proxy_if_needed(ydl_opts, url)
-    print(f"[info] url={url} proxy_applied={bool(ydl_opts.get('proxy'))} domains={YTDLP_PROXY_DOMAINS}", flush=True)
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)

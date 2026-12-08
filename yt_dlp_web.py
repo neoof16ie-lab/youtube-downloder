@@ -60,6 +60,8 @@ YTDLP_PROXY_DOMAINS = (
 
 _wireproxy_proc: subprocess.Popen | None = None
 _wireproxy_error: str = ""
+_wireproxy_logs: deque[str] = deque(maxlen=20)
+_wireproxy_keys: list[str] = []
 
 
 # ==============================================================================
@@ -67,7 +69,7 @@ _wireproxy_error: str = ""
 # ==============================================================================
 def start_wireproxy_if_configured() -> None:
     """proton.conf または WIREPROXY_CONF がある場合、user-space の wireproxy を自動起動する"""
-    global YTDLP_PROXY, _wireproxy_proc, _wireproxy_error
+    global YTDLP_PROXY, _wireproxy_proc, _wireproxy_error, _wireproxy_keys
 
     def normalize_wg_conf(raw: str) -> str:
         val = raw.replace("\\n", "\n").strip()
@@ -100,6 +102,7 @@ def start_wireproxy_if_configured() -> None:
     if "[Socks5]" not in wg_conf:
         wg_conf = f"{wg_conf}\n\n[Socks5]\nBindAddress = 127.0.0.1:1080\n"
 
+    _wireproxy_keys = [ln.split("=")[0].strip() for ln in wg_conf.splitlines() if "=" in ln or ln.startswith("[")]
     runtime_conf = Path("/tmp/wireproxy.conf")
     runtime_conf.write_text(wg_conf, encoding="utf-8")
 
@@ -131,6 +134,14 @@ def start_wireproxy_if_configured() -> None:
         text=True,
     )
     atexit.register(lambda: _wireproxy_proc.terminate() if _wireproxy_proc else None)
+
+    def _drain_wp_logs() -> None:
+        if not _wireproxy_proc or not _wireproxy_proc.stdout:
+            return
+        for line in _wireproxy_proc.stdout:
+            _wireproxy_logs.append(line.rstrip())
+
+    threading.Thread(target=_drain_wp_logs, daemon=True).start()
     time.sleep(1.5)
 
     if _wireproxy_proc.poll() is not None:
@@ -1066,6 +1077,8 @@ def healthz():
         "socks5_1080_open": socks5_open,
         "ytdlp_proxy": YTDLP_PROXY,
         "wireproxy_error": wp_err,
+        "wireproxy_keys": _wireproxy_keys,
+        "wireproxy_logs": list(_wireproxy_logs),
         "proxy_domains": YTDLP_PROXY_DOMAINS,
         "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
         "scratch_weather": {

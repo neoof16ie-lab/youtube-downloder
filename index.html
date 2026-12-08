@@ -200,6 +200,13 @@
       <h1>動画ダウンローダー</h1>
       <p class="subtitle">URLを入力して動画を取得し、storage.to にアップロードして共有リンク（7日間有効）を発行します。</p>
 
+      <div id="vpn-row" style="display: none; margin-bottom: 0.9rem; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
+        <label for="vpn-select" style="font-size: 0.86rem; color: var(--muted);">接続サーバー (VPN):</label>
+        <select id="vpn-select"></select>
+        <span id="vpn-badge" style="font-size: 0.8rem; font-weight: 600; padding: 0.25rem 0.65rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2);"></span>
+        <button id="vpn-refresh-btn" type="button" style="padding: 0.45rem 0.75rem; font-size: 0.8rem; background: #334155;">速度更新</button>
+      </div>
+
       <form id="info-form" class="input-row">
         <input id="video-url" type="url" placeholder="https://www.youtube.com/watch?v=..." required />
         <button id="fetch-btn" type="submit">情報を取得</button>
@@ -256,6 +263,11 @@
   </div>
 
   <script>
+    const vpnRow = document.getElementById("vpn-row");
+    const vpnSelect = document.getElementById("vpn-select");
+    const vpnBadge = document.getElementById("vpn-badge");
+    const vpnRefreshBtn = document.getElementById("vpn-refresh-btn");
+    let vpnListData = [];
     const infoForm = document.getElementById("info-form");
     const urlInput = document.getElementById("video-url");
     const fetchBtn = document.getElementById("fetch-btn");
@@ -277,8 +289,64 @@
     const metaEl = document.getElementById("video-meta");
 
     let currentUrl = "";
+
+    function updateVpnBadge() {
+      const selected = vpnListData.find(v => v.id === vpnSelect.value);
+      if (!selected) return;
+      const pingText = selected.ping_ms !== null ? `${selected.ping_ms}ms` : "応答なし";
+      vpnBadge.textContent = `● ${selected.status_text} (${pingText})`;
+      vpnBadge.style.color = selected.color;
+      vpnBadge.style.borderColor = selected.color;
+    }
+
+    async function loadVpns(force = false) {
+      try {
+        vpnRefreshBtn.disabled = true;
+        const prevVal = vpnSelect.value;
+        const res = await fetch(force ? "/api/vpns?refresh=1" : "/api/vpns");
+        const data = await res.json();
+        vpnListData = data.vpns || [];
+        if (vpnListData.length >= 1) {
+          const groups = {};
+          for (const v of vpnListData) {
+            if (!groups[v.country_name]) groups[v.country_name] = [];
+            groups[v.country_name].push(v);
+          }
+          vpnSelect.innerHTML = Object.entries(groups)
+            .map(([cname, items]) => {
+              const opts = items.map(v => {
+                const p = v.ping_ms !== null ? `${v.ping_ms}ms` : "不可";
+                return `<option value="${v.id}">${v.label} — ${p} [${v.status_text}]</option>`;
+              }).join("");
+              return `<optgroup label="${cname}">${opts}</optgroup>`;
+            })
+            .join("");
+          if (prevVal && vpnListData.some(v => v.id === prevVal)) {
+            vpnSelect.value = prevVal;
+          }
+          updateVpnBadge();
+          vpnRow.style.display = "flex";
+        }
+      } catch (_) {
+      } finally {
+        vpnRefreshBtn.disabled = false;
+      }
+    }
+
+    vpnSelect.addEventListener("change", updateVpnBadge);
+    vpnRefreshBtn.addEventListener("click", () => loadVpns(true));
+    loadVpns(false);
     let currentJobId = "";
     let pollTimer = null;
+
+    async function parseJsonSafe(res) {
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch (_) {
+        throw new Error(`サーバーエラー (HTTP ${res.status}): しばらく待ってから再試行してください。`);
+      }
+    }
 
     function setStatus(msg, type = "info") {
       if (!msg) {
@@ -330,9 +398,9 @@
         const res = await fetch("/api/info", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url })
+          body: JSON.stringify({ url, vpn: vpnSelect.value || "" })
         });
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "情報の取得に失敗しました");
 
         currentUrl = url;
@@ -365,9 +433,9 @@
         const res = await fetch("/api/download", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: currentUrl, preset: formatSelect.value })
+          body: JSON.stringify({ url: currentUrl, preset: formatSelect.value, vpn: vpnSelect.value || "" })
         });
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "ジョブの作成に失敗しました");
 
         const jobId = data.job_id;
@@ -377,7 +445,7 @@
         pollTimer = setInterval(async () => {
           try {
             const stRes = await fetch(`/api/status/${jobId}`);
-            const st = await stRes.json();
+            const st = await parseJsonSafe(stRes);
             if (!stRes.ok) throw new Error(st.error || "状態取得エラー");
 
             progressFill.style.width = `${Math.min(100, st.progress || 0)}%`;

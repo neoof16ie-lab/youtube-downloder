@@ -1060,31 +1060,14 @@ def healthz():
     with process_lock:
         busy = is_busy
     wp_alive = bool(_wireproxy_proc and _wireproxy_proc.poll() is None)
-    wp_err = _wireproxy_error
-    if _wireproxy_proc and _wireproxy_proc.poll() is not None and not wp_err:
-        wp_err = f"wireproxy exited ({_wireproxy_proc.returncode})"
-    socks5_open = False
-    try:
-        with socket.create_connection(("127.0.0.1", 1080), timeout=1.0):
-            socks5_open = True
-    except OSError:
-        socks5_open = False
-
     return jsonify({
         "status": "ok",
         "busy": busy,
         "wireproxy": wp_alive,
-        "socks5_1080_open": socks5_open,
-        "ytdlp_proxy": YTDLP_PROXY,
-        "wireproxy_error": wp_err,
-        "wireproxy_keys": _wireproxy_keys,
-        "wireproxy_logs": list(_wireproxy_logs),
-        "proxy_domains": YTDLP_PROXY_DOMAINS,
         "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
         "scratch_weather": {
             "enabled": bool(os.environ.get("SCRATCH_PROJECT_ID", "").strip()),
             "running": _scratch_running,
-            "error": _scratch_error,
         },
     })
 

@@ -1,33 +1,3 @@
-"""
-yt-dlp + storage.to 動画ダウンローダー / P2P地震情報モニター / Scratch天気予報 統合バックエンド
-(Docker / Gunicorn 専用・単一ファイル構成)
-
-このファイル (yt_dlp_web.py) と index.html だけで以下の3機能がすべて動作します:
-  1. 動画ダウンローダー (/, /api/info, /api/download, /api/status/<id>, /api/cancel/<id>)
-     - Proton VPN などの WireGuard 設定 (proton.conf または WIREPROXY_CONF) で wireproxy 自動起動
-     - 同時1ジョブ排他制御・storage.to (7日間有効) アップロード・一時ファイル即時削除・gc.collect()
-  2. P2P地震情報・緊急地震速報モニター (/eew, /api/eew)
-     - バックグラウンドで WebSocket (または REST) 常時受信
-  3. Scratch クラウド変数 × Open-Meteo 天気予報 (SCRATCH_PROJECT_ID 設定時に自動起動)
-
-環境変数 (任意):
-    WIREPROXY_CONF       : WireGuard .conf の中身 (設定時は wireproxy を自動起動)
-    ALLOWED_ORIGIN       : CORS を許可するフロントエンドのURL (未設定時は *)
-    STORAGE_TOKEN        : storage.to の個人APIトークン (未設定時は匿名アップロード)
-    MAX_FILESIZE_MB      : 1ファイルあたりの上限サイズ MB (デフォルト: 500)
-    RATE_LIMIT_PER_MIN   : 1IPあたりの1分間リクエスト上限 (デフォルト: 15)
-    YTDLP_PROXY          : yt-dlp 用プロキシURL (wireproxy 自動起動時は socks5h://127.0.0.1:1080)
-    YTDLP_PROXY_DOMAINS  : プロキシを適用するドメイン (全サイトは * / デフォルト: tver.jp)
-    SCRATCH_PROJECT_ID   : Scratch プロジェクト ID (設定時のみ天気予報バックエンドを起動)
-    SCRATCH_USERNAME     : Scratch ユーザー名
-    SCRATCH_SESSION_ID   : Scratch セッションID (Cookie の scratchsessionsid)
-    SCRATCH_PASSWORD     : Scratch パスワード (SCRATCH_SESSION_ID 未設定時に使用)
-    SCRATCH_LAT_VAR      : 緯度を受信するクラウド変数名 (デフォルト: lat)
-    SCRATCH_LON_VAR      : 経度を受信するクラウド変数名 (デフォルト: lon)
-    SCRATCH_WEATHER_VAR  : 天気コードを返すクラウド変数名 (デフォルト: weather)
-    SCRATCH_TEMP_VAR     : 気温を返すクラウド変数名 (デフォルト: temp)
-"""
-
 import atexit
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -584,6 +554,13 @@ def handle_preflight():
     return None
 
 
+@app.errorhandler(Exception)
+def handle_unexpected_error(exc):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": f"サーバーエラー: {exc}"}), 500
+    return make_response(f"Internal Server Error: {exc}", 500)
+
+
 @app.after_request
 def add_cors_headers(resp):
     resp.headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
@@ -1075,10 +1052,19 @@ def healthz():
     wp_err = _wireproxy_error
     if _wireproxy_proc and _wireproxy_proc.poll() is not None and not wp_err:
         wp_err = f"wireproxy exited ({_wireproxy_proc.returncode})"
+    socks5_open = False
+    try:
+        with socket.create_connection(("127.0.0.1", 1080), timeout=1.0):
+            socks5_open = True
+    except OSError:
+        socks5_open = False
+
     return jsonify({
         "status": "ok",
         "busy": busy,
         "wireproxy": wp_alive,
+        "socks5_1080_open": socks5_open,
+        "ytdlp_proxy": YTDLP_PROXY,
         "wireproxy_error": wp_err,
         "proxy_domains": YTDLP_PROXY_DOMAINS,
         "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
@@ -1110,7 +1096,7 @@ def get_video_info():
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "socket_timeout": 30,
+        "socket_timeout": 15,
     }
     apply_proxy_if_needed(ydl_opts, url)
     try:

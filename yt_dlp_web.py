@@ -59,12 +59,6 @@ YTDLP_PROXY_DOMAINS = (
     os.environ.get("YTDLP_PROXY_DOMAINS", "").strip(" \"'") or "tver.jp"
 )
 
-VPN_PROFILES: dict[str, dict] = {}
-_wireproxy_error: str = ""
-_wireproxy_logs: deque[str] = deque(maxlen=20)
-_vpn_ping_cache: dict[str, dict] = {}
-_vpn_ping_lock = threading.Lock()
-
 COUNTRY_NAMES = {
     "JP": "🇯🇵 日本 (JP)",
     "US": "🇺🇸 アメリカ (US)",
@@ -76,85 +70,44 @@ COUNTRY_NAMES = {
     "NO": "🇳🇴 ノルウェー (NO)",
 }
 
+VPN_PROFILES: dict[str, dict] = {}
+_vpn_switch_lock = threading.Lock()
+_active_vpn_id: str = ""
+_wireproxy_proc: subprocess.Popen | None = None
+_wireproxy_bin: Path | None = None
+_wireproxy_error: str = ""
+_wireproxy_logs: deque[str] = deque(maxlen=20)
+
 
 # ==============================================================================
-# 1. wireproxy 複数サーバー自動起動 (Proton VPN 等)
+# 1. wireproxy 単一アクティブ切替 (Proton VPN 無料枠の同時1接続制限対応)
 # ==============================================================================
 def _ensure_wireproxy_binary() -> Path:
+    global _wireproxy_bin
+    if _wireproxy_bin and _wireproxy_bin.exists():
+        return _wireproxy_bin
+
     wireproxy_bin = BASE_DIR / "wireproxy"
-    if wireproxy_bin.exists():
-        return wireproxy_bin
-
-    machine = platform.machine().lower()
-    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
-    url = f"https://github.com/windtf/wireproxy/releases/latest/download/wireproxy_linux_{arch}.tar.gz"
-    archive_path = Path("/tmp/wireproxy.tar.gz")
-    print(f"[boot] downloading wireproxy ({arch}) from {url}", flush=True)
-    urllib.request.urlretrieve(url, archive_path)
-    with tarfile.open(archive_path, "r:gz") as tf:
-        for member in tf.getmembers():
-            if member.name.endswith("wireproxy") and member.isfile():
-                src = tf.extractfile(member)
-                if src is not None:
-                    wireproxy_bin.write_bytes(src.read())
-                    break
-    archive_path.unlink(missing_ok=True)
     if not wireproxy_bin.exists():
-        raise RuntimeError("wireproxy binary not found inside downloaded archive")
-    wireproxy_bin.chmod(0o755)
+        machine = platform.machine().lower()
+        arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+        url = f"https://github.com/windtf/wireproxy/releases/latest/download/wireproxy_linux_{arch}.tar.gz"
+        archive_path = Path("/tmp/wireproxy.tar.gz")
+        print(f"[boot] downloading wireproxy ({arch}) from {url}", flush=True)
+        urllib.request.urlretrieve(url, archive_path)
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if member.name.endswith("wireproxy") and member.isfile():
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        wireproxy_bin.write_bytes(src.read())
+                        break
+        archive_path.unlink(missing_ok=True)
+        if not wireproxy_bin.exists():
+            raise RuntimeError("wireproxy binary not found inside downloaded archive")
+        wireproxy_bin.chmod(0o755)
+    _wireproxy_bin = wireproxy_bin
     return wireproxy_bin
-
-
-def _extract_country_code(label: str, slot_id: str) -> str:
-    env_cc = os.environ.get(f"WIREPROXY_COUNTRY_{slot_id}", "").strip().upper()
-    if env_cc:
-        return env_cc
-    m = re.match(r"^([A-Z]{2})(?:-|_|)", label.upper())
-    if m:
-        return m.group(1)
-    return "OTHER"
-
-
-def _ping_level_info(ping_ms: int | None) -> tuple[int, str, str]:
-    if ping_ms is None:
-        return 1, "接続不可", "#ef4444"
-    if ping_ms < 150:
-        return 5, "極速", "#22c55e"
-    if ping_ms < 350:
-        return 4, "速い", "#84cc16"
-    if ping_ms < 700:
-        return 3, "普通", "#eab308"
-    if ping_ms < 1500:
-        return 2, "遅い", "#f97316"
-    return 1, "非常に遅い", "#ef4444"
-
-
-def _measure_vpn_ping(prof: dict) -> dict:
-    start = time.perf_counter()
-    ping_ms: int | None = None
-    try:
-        resp = requests.get(
-            "https://www.google.com/generate_204",
-            proxies={"http": prof["proxy"], "https": prof["proxy"]},
-            timeout=3.0,
-        )
-        if resp.status_code < 500:
-            ping_ms = max(1, int((time.perf_counter() - start) * 1000))
-    except Exception:
-        ping_ms = None
-
-    level, status_text, color = _ping_level_info(ping_ms)
-    cc = prof.get("country", "OTHER")
-    return {
-        "id": prof["id"],
-        "label": prof["label"],
-        "country": cc,
-        "country_name": COUNTRY_NAMES.get(cc, f"🌐 その他 ({cc})"),
-        "ping_ms": ping_ms,
-        "level": level,
-        "status_text": status_text,
-        "color": color,
-    }
 
 
 def _extract_vpn_label(raw: str, fallback: str) -> str:
@@ -169,7 +122,17 @@ def _extract_vpn_label(raw: str, fallback: str) -> str:
     return fallback
 
 
-def _normalize_wg_conf(raw: str, socks_port: int) -> str:
+def _extract_country_code(label: str, slot_id: str) -> str:
+    env_cc = os.environ.get(f"WIREPROXY_COUNTRY_{slot_id}", "").strip().upper()
+    if env_cc:
+        return env_cc
+    m = re.match(r"^([A-Z]{2})(?:-|_|\b)", label.upper())
+    if m:
+        return m.group(1)
+    return "OTHER"
+
+
+def _normalize_wg_conf(raw: str, socks_port: int = 1080) -> str:
     val = raw.replace("\\n", "\n").strip()
     if "\n" in val:
         lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -186,7 +149,6 @@ def _normalize_wg_conf(raw: str, socks_port: int) -> str:
             val = re.sub(rf"\s+(?={re.escape(token)}(?:\s*=|\s|$))", "\n", val)
         lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
 
-    # 既存の [Socks5] セクションを除去して指定ポートで付け直す
     cleaned: list[str] = []
     skip_socks = False
     for ln in lines:
@@ -200,12 +162,106 @@ def _normalize_wg_conf(raw: str, socks_port: int) -> str:
     return "\n".join(cleaned) + "\n"
 
 
-def start_wireproxy_if_configured() -> None:
-    """設定されているすべての WIREPROXY_CONF* / proton*.conf を起動する"""
-    global YTDLP_PROXY, _wireproxy_error
+def _ping_level_info(ping_ms: int | None) -> tuple[int, str, str]:
+    if ping_ms is None:
+        return 1, "接続不可", "#ef4444"
+    if ping_ms < 150:
+        return 5, "極速", "#22c55e"
+    if ping_ms < 350:
+        return 4, "速い", "#84cc16"
+    if ping_ms < 700:
+        return 3, "普通", "#eab308"
+    if ping_ms < 1500:
+        return 2, "遅い", "#f97316"
+    return 1, "非常に遅い", "#ef4444"
+
+
+def _measure_active_ping() -> int | None:
+    start = time.perf_counter()
+    try:
+        resp = requests.get(
+            "https://www.google.com/generate_204",
+            proxies={"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"},
+            timeout=4.0,
+        )
+        if resp.status_code < 500:
+            return max(1, int((time.perf_counter() - start) * 1000))
+    except Exception:
+        pass
+    return None
+
+
+def switch_wireproxy(vpn_id: str) -> None:
+    """指定された vpn_id の wireproxy のみを 127.0.0.1:1080 で起動する"""
+    global _active_vpn_id, _wireproxy_proc, _wireproxy_error, YTDLP_PROXY
+
+    if not VPN_PROFILES:
+        return
+    if vpn_id not in VPN_PROFILES:
+        vpn_id = next(iter(VPN_PROFILES))
+
+    with _vpn_switch_lock:
+        if (
+            _active_vpn_id == vpn_id
+            and _wireproxy_proc is not None
+            and _wireproxy_proc.poll() is None
+        ):
+            return
+
+        if _wireproxy_proc is not None:
+            try:
+                _wireproxy_proc.terminate()
+                _wireproxy_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    _wireproxy_proc.kill()
+                except Exception:
+                    pass
+            _wireproxy_proc = None
+
+        prof = VPN_PROFILES[vpn_id]
+        bin_path = _ensure_wireproxy_binary()
+        runtime_conf = Path("/tmp/wireproxy_active.conf")
+        runtime_conf.write_text(prof["wg_conf"], encoding="utf-8")
+
+        print(f"[vpn] switching to {prof['label']} (slot {vpn_id})", flush=True)
+        proc = subprocess.Popen(
+            [str(bin_path), "-c", str(runtime_conf)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        _wireproxy_proc = proc
+        _active_vpn_id = vpn_id
+
+        def _drain(p=proc, lbl=prof["label"]) -> None:
+            if not p.stdout:
+                return
+            for line in p.stdout:
+                _wireproxy_logs.append(f"[{lbl}] {line.rstrip()}")
+
+        threading.Thread(target=_drain, daemon=True).start()
+
+        # 127.0.0.1:1080 が開くまで最大 4秒待機
+        for _ in range(20):
+            if proc.poll() is not None:
+                _wireproxy_error = f"wireproxy[{vpn_id}] exited ({proc.returncode})"
+                return
+            try:
+                with socket.create_connection(("127.0.0.1", 1080), timeout=0.3):
+                    break
+            except OSError:
+                time.sleep(0.2)
+
+        time.sleep(0.8)  # WireGuard 初回ハンドシェイク余裕
+        _wireproxy_error = ""
+        YTDLP_PROXY = "socks5h://127.0.0.1:1080"
+
+
+def init_vpn_profiles() -> None:
+    global _wireproxy_error
 
     raw_configs: list[tuple[str, str]] = []
-
     base_env = os.environ.get("WIREPROXY_CONF", "").strip()
     if base_env and not os.environ.get("WIREPROXY_CONF_1", "").strip():
         raw_configs.append(("1", base_env))
@@ -224,58 +280,28 @@ def start_wireproxy_if_configured() -> None:
         _wireproxy_error = "WIREPROXY_CONF も proton.conf も見つかりません"
         return
 
-    wireproxy_bin = _ensure_wireproxy_binary()
-
     country_counters: dict[str, int] = {}
-    for idx, (slot_id, raw_conf) in enumerate(raw_configs):
-        port = 1080 + idx
+    for slot_id, raw_conf in raw_configs:
         raw_label = _extract_vpn_label(raw_conf, f"SERVER-{slot_id}")
         country = _extract_country_code(raw_label, slot_id)
         country_counters[country] = country_counters.get(country, 0) + 1
         default_label = f"{country}-{country_counters[country]}"
         label = os.environ.get(f"WIREPROXY_NAME_{slot_id}", "").strip() or default_label
-
-        wg_conf = _normalize_wg_conf(raw_conf, port)
-        runtime_conf = Path(f"/tmp/wireproxy_{slot_id}.conf")
-        runtime_conf.write_text(wg_conf, encoding="utf-8")
-
-        proc = subprocess.Popen(
-            [str(wireproxy_bin), "-c", str(runtime_conf)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        atexit.register(lambda p=proc: p.terminate() if p else None)
-
-        def _drain(p=proc, lbl=label) -> None:
-            if not p.stdout:
-                return
-            for line in p.stdout:
-                _wireproxy_logs.append(f"[{lbl}] {line.rstrip()}")
-
-        threading.Thread(target=_drain, daemon=True).start()
         VPN_PROFILES[slot_id] = {
             "id": slot_id,
             "label": label,
             "country": country,
-            "proxy": f"socks5h://127.0.0.1:{port}",
-            "proc": proc,
+            "country_name": COUNTRY_NAMES.get(country, f"🌐 その他 ({country})"),
+            "wg_conf": _normalize_wg_conf(raw_conf, 1080),
         }
 
-    time.sleep(1.5)
-    for slot_id, prof in list(VPN_PROFILES.items()):
-        p = prof["proc"]
-        if p.poll() is not None:
-            _wireproxy_error = f"wireproxy[{slot_id}] exited ({p.returncode})"
-            VPN_PROFILES.pop(slot_id, None)
-
-    if VPN_PROFILES and not YTDLP_PROXY:
-        first_id = next(iter(VPN_PROFILES))
-        YTDLP_PROXY = VPN_PROFILES[first_id]["proxy"]
+    atexit.register(lambda: _wireproxy_proc.terminate() if _wireproxy_proc else None)
+    first_id = next(iter(VPN_PROFILES))
+    switch_wireproxy(first_id)
 
 
 try:
-    start_wireproxy_if_configured()
+    init_vpn_profiles()
 except Exception as boot_exc:
     _wireproxy_error = str(boot_exc)
     print(f"[boot] wireproxy init failed: {boot_exc}", flush=True)
@@ -810,9 +836,9 @@ def is_safe_public_url(url: str) -> tuple[bool, str]:
 
 
 def apply_proxy_if_needed(ydl_opts: dict, url: str, vpn_id: str = "") -> None:
-    proxy_url = YTDLP_PROXY
     if vpn_id and vpn_id in VPN_PROFILES:
-        proxy_url = VPN_PROFILES[vpn_id]["proxy"]
+        switch_wireproxy(vpn_id)
+    proxy_url = YTDLP_PROXY
     if not proxy_url:
         return
     if YTDLP_PROXY_DOMAINS == "*":
@@ -1194,37 +1220,66 @@ def eew_api():
 
 @app.get("/api/vpns")
 def list_vpns():
-    force = request.args.get("refresh") == "1"
-    now = time.time()
-    active_profs = [prof for prof in VPN_PROFILES.values() if prof["proc"].poll() is None]
-    if not active_profs:
-        return jsonify({"vpns": []})
+    if not VPN_PROFILES:
+        return jsonify({"vpns": [], "active": ""})
 
-    with _vpn_ping_lock:
-        cached = _vpn_ping_cache.get("data")
-        cached_at = _vpn_ping_cache.get("ts", 0.0)
-    if not force and cached is not None and (now - cached_at) < 15.0:
-        return jsonify({"vpns": cached})
+    active_ping = _measure_active_ping() if (_wireproxy_proc and _wireproxy_proc.poll() is None) else None
+    results = []
+    for prof in sorted(VPN_PROFILES.values(), key=lambda x: int(x["id"])):
+        is_active = prof["id"] == _active_vpn_id
+        if is_active:
+            level, status_text, color = _ping_level_info(active_ping)
+            ping_ms = active_ping
+        else:
+            level, status_text, color = 0, "待機中", "#94a3b8"
+            ping_ms = None
+        results.append({
+            "id": prof["id"],
+            "label": prof["label"],
+            "country": prof["country"],
+            "country_name": prof["country_name"],
+            "active": is_active,
+            "ping_ms": ping_ms,
+            "level": level,
+            "status_text": status_text,
+            "color": color,
+        })
+    return jsonify({"vpns": results, "active": _active_vpn_id})
 
-    with ThreadPoolExecutor(max_workers=min(8, len(active_profs))) as pool:
-        results = list(pool.map(_measure_vpn_ping, active_profs))
 
-    results.sort(key=lambda x: int(x["id"]))
-    with _vpn_ping_lock:
-        _vpn_ping_cache["data"] = results
-        _vpn_ping_cache["ts"] = time.time()
-    return jsonify({"vpns": results})
+@app.post("/api/vpns/select")
+def select_vpn():
+    with process_lock:
+        if is_busy:
+            return jsonify({"error": "動画処理中は VPN を切り替えられません。"}), 409
+
+    payload = request.get_json(silent=True) or {}
+    vpn_id = str(payload.get("vpn") or "").strip()
+    if vpn_id not in VPN_PROFILES:
+        return jsonify({"error": "指定された VPN サーバーが見つかりません。"}), 404
+
+    switch_wireproxy(vpn_id)
+    ping_ms = _measure_active_ping()
+    level, status_text, color = _ping_level_info(ping_ms)
+    return jsonify({
+        "active": _active_vpn_id,
+        "ping_ms": ping_ms,
+        "level": level,
+        "status_text": status_text,
+        "color": color,
+    })
 
 
 @app.get("/healthz")
 def healthz():
     with process_lock:
         busy = is_busy
-    wp_alive = any(prof["proc"].poll() is None for prof in VPN_PROFILES.values())
+    wp_alive = bool(_wireproxy_proc and _wireproxy_proc.poll() is None)
     return jsonify({
         "status": "ok",
         "busy": busy,
         "wireproxy": wp_alive,
+        "active_vpn": _active_vpn_id,
         "vpn_count": len(VPN_PROFILES),
         "storage_max_downloads": STORAGE_MAX_DOWNLOADS,
         "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
@@ -1256,7 +1311,7 @@ def get_video_info():
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "socket_timeout": 15,
+        "socket_timeout": 20,
     }
     apply_proxy_if_needed(ydl_opts, url, vpn_id)
     try:

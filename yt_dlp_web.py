@@ -866,6 +866,14 @@ def upload_to_storage_to(
         if exp_data.get("file", {}).get("expires_at"):
             file_info["expires_at"] = exp_data["file"]["expires_at"]
 
+    # 1回ダウンロードされたら自動削除されるよう上限を1に設定
+    requests.post(
+        f"{STORAGE_TO_BASE}/file/{file_id}/max-downloads",
+        headers=storage_to_headers(confirm_owner_token),
+        json={"max_downloads": 1},
+        timeout=(15, 30),
+    )
+
     return file_info
 
 

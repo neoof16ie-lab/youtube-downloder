@@ -59,24 +59,121 @@ YTDLP_PROXY_DOMAINS = (
     os.environ.get("YTDLP_PROXY_DOMAINS", "").strip(" \"'") or "tver.jp"
 )
 
-_wireproxy_proc: subprocess.Popen | None = None
+VPN_PROFILES: dict[str, dict] = {}
 _wireproxy_error: str = ""
 _wireproxy_logs: deque[str] = deque(maxlen=20)
-_wireproxy_keys: list[str] = []
+_vpn_ping_cache: dict[str, dict] = {}
+_vpn_ping_lock = threading.Lock()
+
+COUNTRY_NAMES = {
+    "JP": "🇯🇵 日本 (JP)",
+    "US": "🇺🇸 アメリカ (US)",
+    "NL": "🇳🇱 オランダ (NL)",
+    "RO": "🇷🇴 ルーマニア (RO)",
+    "PL": "🇵🇱 ポーランド (PL)",
+    "SG": "🇸🇬 シンガポール (SG)",
+    "CH": "🇨🇭 スイス (CH)",
+    "NO": "🇳🇴 ノルウェー (NO)",
+}
 
 
 # ==============================================================================
-# 1. wireproxy 自動起動 (Proton VPN 等)
+# 1. wireproxy 複数サーバー自動起動 (Proton VPN 等)
 # ==============================================================================
-def start_wireproxy_if_configured() -> None:
-    """proton.conf または WIREPROXY_CONF がある場合、user-space の wireproxy を自動起動する"""
-    global YTDLP_PROXY, _wireproxy_proc, _wireproxy_error, _wireproxy_keys
+def _ensure_wireproxy_binary() -> Path:
+    wireproxy_bin = BASE_DIR / "wireproxy"
+    if wireproxy_bin.exists():
+        return wireproxy_bin
 
-    def normalize_wg_conf(raw: str) -> str:
-        val = raw.replace("\\n", "\n").strip()
-        if "\n" in val:
-            lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-            return "\n".join(lines)
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    url = f"https://github.com/windtf/wireproxy/releases/latest/download/wireproxy_linux_{arch}.tar.gz"
+    archive_path = Path("/tmp/wireproxy.tar.gz")
+    print(f"[boot] downloading wireproxy ({arch}) from {url}", flush=True)
+    urllib.request.urlretrieve(url, archive_path)
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.name.endswith("wireproxy") and member.isfile():
+                src = tf.extractfile(member)
+                if src is not None:
+                    wireproxy_bin.write_bytes(src.read())
+                    break
+    archive_path.unlink(missing_ok=True)
+    if not wireproxy_bin.exists():
+        raise RuntimeError("wireproxy binary not found inside downloaded archive")
+    wireproxy_bin.chmod(0o755)
+    return wireproxy_bin
+
+
+def _extract_country_code(label: str, slot_id: str) -> str:
+    env_cc = os.environ.get(f"WIREPROXY_COUNTRY_{slot_id}", "").strip().upper()
+    if env_cc:
+        return env_cc
+    m = re.match(r"^([A-Z]{2})(?:-|_|)", label.upper())
+    if m:
+        return m.group(1)
+    return "OTHER"
+
+
+def _ping_level_info(ping_ms: int | None) -> tuple[int, str, str]:
+    if ping_ms is None:
+        return 1, "接続不可", "#ef4444"
+    if ping_ms < 150:
+        return 5, "極速", "#22c55e"
+    if ping_ms < 350:
+        return 4, "速い", "#84cc16"
+    if ping_ms < 700:
+        return 3, "普通", "#eab308"
+    if ping_ms < 1500:
+        return 2, "遅い", "#f97316"
+    return 1, "非常に遅い", "#ef4444"
+
+
+def _measure_vpn_ping(prof: dict) -> dict:
+    start = time.perf_counter()
+    ping_ms: int | None = None
+    try:
+        resp = requests.get(
+            "https://www.google.com/generate_204",
+            proxies={"http": prof["proxy"], "https": prof["proxy"]},
+            timeout=3.0,
+        )
+        if resp.status_code < 500:
+            ping_ms = max(1, int((time.perf_counter() - start) * 1000))
+    except Exception:
+        ping_ms = None
+
+    level, status_text, color = _ping_level_info(ping_ms)
+    cc = prof.get("country", "OTHER")
+    return {
+        "id": prof["id"],
+        "label": prof["label"],
+        "country": cc,
+        "country_name": COUNTRY_NAMES.get(cc, f"🌐 その他 ({cc})"),
+        "ping_ms": ping_ms,
+        "level": level,
+        "status_text": status_text,
+        "color": color,
+    }
+
+
+def _extract_vpn_label(raw: str, fallback: str) -> str:
+    m = re.search(r"JP-FREE#\d+|(?:[A-Z]{2}-FREE#\d+)", raw)
+    if m:
+        return m.group(0)
+    m2 = re.search(r"\[Peer\]\s*#\s*([^\r\n]+)", raw)
+    if m2:
+        lbl = m2.group(1).strip().split()[0]
+        if lbl:
+            return lbl
+    return fallback
+
+
+def _normalize_wg_conf(raw: str, socks_port: int) -> str:
+    val = raw.replace("\\n", "\n").strip()
+    if "\n" in val:
+        lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    else:
         idx = val.find("[Interface]")
         if idx != -1:
             val = val[idx:]
@@ -88,71 +185,93 @@ def start_wireproxy_if_configured() -> None:
         ):
             val = re.sub(rf"\s+(?={re.escape(token)}(?:\s*=|\s|$))", "\n", val)
         lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-        return "\n".join(lines)
 
-    env_conf = os.environ.get("WIREPROXY_CONF", "").strip()
-    file_conf_path = BASE_DIR / "proton.conf"
-    if env_conf:
-        wg_conf = normalize_wg_conf(env_conf)
-    elif file_conf_path.exists():
-        wg_conf = normalize_wg_conf(file_conf_path.read_text(encoding="utf-8"))
-    else:
+    # 既存の [Socks5] セクションを除去して指定ポートで付け直す
+    cleaned: list[str] = []
+    skip_socks = False
+    for ln in lines:
+        if ln.startswith("["):
+            skip_socks = ln.lower().startswith("[socks5]")
+        if not skip_socks:
+            cleaned.append(ln)
+
+    cleaned.append("[Socks5]")
+    cleaned.append(f"BindAddress = 127.0.0.1:{socks_port}")
+    return "\n".join(cleaned) + "\n"
+
+
+def start_wireproxy_if_configured() -> None:
+    """設定されているすべての WIREPROXY_CONF* / proton*.conf を起動する"""
+    global YTDLP_PROXY, _wireproxy_error
+
+    raw_configs: list[tuple[str, str]] = []
+
+    base_env = os.environ.get("WIREPROXY_CONF", "").strip()
+    if base_env and not os.environ.get("WIREPROXY_CONF_1", "").strip():
+        raw_configs.append(("1", base_env))
+
+    for i in range(1, 11):
+        val = os.environ.get(f"WIREPROXY_CONF_{i}", "").strip()
+        if val:
+            raw_configs.append((str(i), val))
+
+    if not raw_configs:
+        file_conf_path = BASE_DIR / "proton.conf"
+        if file_conf_path.exists():
+            raw_configs.append(("1", file_conf_path.read_text(encoding="utf-8").strip()))
+
+    if not raw_configs:
         _wireproxy_error = "WIREPROXY_CONF も proton.conf も見つかりません"
         return
 
-    if "[Socks5]" not in wg_conf:
-        wg_conf = f"{wg_conf}\n\n[Socks5]\nBindAddress = 127.0.0.1:1080\n"
+    wireproxy_bin = _ensure_wireproxy_binary()
 
-    _wireproxy_keys = [ln.split("=")[0].strip() for ln in wg_conf.splitlines() if "=" in ln or ln.startswith("[")]
-    runtime_conf = Path("/tmp/wireproxy.conf")
-    runtime_conf.write_text(wg_conf, encoding="utf-8")
+    country_counters: dict[str, int] = {}
+    for idx, (slot_id, raw_conf) in enumerate(raw_configs):
+        port = 1080 + idx
+        raw_label = _extract_vpn_label(raw_conf, f"SERVER-{slot_id}")
+        country = _extract_country_code(raw_label, slot_id)
+        country_counters[country] = country_counters.get(country, 0) + 1
+        default_label = f"{country}-{country_counters[country]}"
+        label = os.environ.get(f"WIREPROXY_NAME_{slot_id}", "").strip() or default_label
 
-    wireproxy_bin = BASE_DIR / "wireproxy"
-    if not wireproxy_bin.exists():
-        machine = platform.machine().lower()
-        arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
-        url = f"https://github.com/windtf/wireproxy/releases/latest/download/wireproxy_linux_{arch}.tar.gz"
-        archive_path = Path("/tmp/wireproxy.tar.gz")
-        print(f"[boot] downloading wireproxy ({arch}) from {url}", flush=True)
-        urllib.request.urlretrieve(url, archive_path)
-        with tarfile.open(archive_path, "r:gz") as tf:
-            for member in tf.getmembers():
-                if member.name.endswith("wireproxy") and member.isfile():
-                    src = tf.extractfile(member)
-                    if src is not None:
-                        wireproxy_bin.write_bytes(src.read())
-                        break
-        archive_path.unlink(missing_ok=True)
-        if not wireproxy_bin.exists():
-            raise RuntimeError("wireproxy binary not found inside downloaded archive")
-        wireproxy_bin.chmod(0o755)
+        wg_conf = _normalize_wg_conf(raw_conf, port)
+        runtime_conf = Path(f"/tmp/wireproxy_{slot_id}.conf")
+        runtime_conf.write_text(wg_conf, encoding="utf-8")
 
-    print("[boot] starting wireproxy on socks5h://127.0.0.1:1080", flush=True)
-    _wireproxy_proc = subprocess.Popen(
-        [str(wireproxy_bin), "-c", str(runtime_conf)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    atexit.register(lambda: _wireproxy_proc.terminate() if _wireproxy_proc else None)
+        proc = subprocess.Popen(
+            [str(wireproxy_bin), "-c", str(runtime_conf)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        atexit.register(lambda p=proc: p.terminate() if p else None)
 
-    def _drain_wp_logs() -> None:
-        if not _wireproxy_proc or not _wireproxy_proc.stdout:
-            return
-        for line in _wireproxy_proc.stdout:
-            _wireproxy_logs.append(line.rstrip())
+        def _drain(p=proc, lbl=label) -> None:
+            if not p.stdout:
+                return
+            for line in p.stdout:
+                _wireproxy_logs.append(f"[{lbl}] {line.rstrip()}")
 
-    threading.Thread(target=_drain_wp_logs, daemon=True).start()
+        threading.Thread(target=_drain, daemon=True).start()
+        VPN_PROFILES[slot_id] = {
+            "id": slot_id,
+            "label": label,
+            "country": country,
+            "proxy": f"socks5h://127.0.0.1:{port}",
+            "proc": proc,
+        }
+
     time.sleep(1.5)
+    for slot_id, prof in list(VPN_PROFILES.items()):
+        p = prof["proc"]
+        if p.poll() is not None:
+            _wireproxy_error = f"wireproxy[{slot_id}] exited ({p.returncode})"
+            VPN_PROFILES.pop(slot_id, None)
 
-    if _wireproxy_proc.poll() is not None:
-        out = _wireproxy_proc.stdout.read()[:300] if _wireproxy_proc.stdout else ""
-        keys_found = [ln.split("=")[0].strip() for ln in wg_conf.splitlines() if "=" in ln or ln.startswith("[")]
-        _wireproxy_error = f"wireproxy exited ({_wireproxy_proc.returncode}): {out} | keys={keys_found}"
-        return
-
-    if not YTDLP_PROXY:
-        YTDLP_PROXY = "socks5h://127.0.0.1:1080"
+    if VPN_PROFILES and not YTDLP_PROXY:
+        first_id = next(iter(VPN_PROFILES))
+        YTDLP_PROXY = VPN_PROFILES[first_id]["proxy"]
 
 
 try:
@@ -511,10 +630,6 @@ def _run_scratch_loop() -> None:
                     encoded_temp = encode_two_digit_rule(temp_c, decimals=1)
                     cloud.set_var(weather_var, simple_code)
                     cloud.set_var(temp_var, encoded_temp)
-                    print(
-                        f"[scratch_weather] ({lat_v}, {lon_v}) -> weather={simple_code}, temp={temp_c}C ({encoded_temp})",
-                        flush=True,
-                    )
                 except Exception as exc:
                     print(f"[scratch_weather] weather/set_var error: {exc}", flush=True)
 
@@ -537,7 +652,6 @@ def start_scratch_weather_background() -> None:
     threading.Thread(target=_run_scratch_loop, daemon=True).start()
 
 
-# バックグラウンドサービスを起動
 start_eew_background()
 start_scratch_weather_background()
 
@@ -695,17 +809,20 @@ def is_safe_public_url(url: str) -> tuple[bool, str]:
     return True, ""
 
 
-def apply_proxy_if_needed(ydl_opts: dict, url: str) -> None:
-    if not YTDLP_PROXY:
+def apply_proxy_if_needed(ydl_opts: dict, url: str, vpn_id: str = "") -> None:
+    proxy_url = YTDLP_PROXY
+    if vpn_id and vpn_id in VPN_PROFILES:
+        proxy_url = VPN_PROFILES[vpn_id]["proxy"]
+    if not proxy_url:
         return
     if YTDLP_PROXY_DOMAINS == "*":
-        ydl_opts["proxy"] = YTDLP_PROXY
+        ydl_opts["proxy"] = proxy_url
         return
 
     host = (urlparse(url).hostname or "").lower()
     domains = [d.strip().lower() for d in YTDLP_PROXY_DOMAINS.split(",") if d.strip()]
     if any(host == d or host.endswith(f".{d}") for d in domains):
-        ydl_opts["proxy"] = YTDLP_PROXY
+        ydl_opts["proxy"] = proxy_url
 
 
 def sanitize_filename(name: str) -> str:
@@ -868,17 +985,23 @@ def upload_to_storage_to(
             file_info["expires_at"] = exp_data["file"]["expires_at"]
 
     if STORAGE_MAX_DOWNLOADS > 0:
-        requests.post(
+        md_resp = requests.post(
             f"{STORAGE_TO_BASE}/file/{file_id}/max-downloads",
             headers=storage_to_headers(confirm_owner_token),
             json={"max_downloads": STORAGE_MAX_DOWNLOADS},
             timeout=(15, 30),
         )
+        print(
+            f"[{tag}] storage.to max-downloads={STORAGE_MAX_DOWNLOADS} status={md_resp.status_code} body={md_resp.text[:200]}",
+            flush=True,
+        )
+        if not md_resp.ok:
+            raise RuntimeError(f"max-downloads 設定失敗 ({md_resp.status_code}): {md_resp.text[:200]}")
 
     return file_info
 
 
-def run_download_job(job_id: str, url: str, preset: str) -> None:
+def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> None:
     global is_busy
     tag = job_id[:8]
 
@@ -911,11 +1034,12 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
+        "concurrent_fragment_downloads": 4,
         "outtmpl": outtmpl,
         "max_filesize": MAX_FILESIZE_MB * 1024 * 1024,
         "progress_hooks": [progress_hook],
     }
-    apply_proxy_if_needed(ydl_opts, url)
+    apply_proxy_if_needed(ydl_opts, url, vpn_id)
 
     if preset == "best_mp4":
         ydl_opts["format"] = "bv*+ba/b"
@@ -952,6 +1076,10 @@ def run_download_job(job_id: str, url: str, preset: str) -> None:
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
+            print(
+                f"[{tag}] selected format={info.get('format')} vcodec={info.get('vcodec')} acodec={info.get('acodec')}",
+                flush=True,
+            )
             video_title = info.get("title") or ""
             prepared = Path(ydl.prepare_filename(info))
         info = None
@@ -1064,15 +1192,41 @@ def eew_api():
     return jsonify({"mode": _eew_mode, "running": _eew_running, "events": items})
 
 
+@app.get("/api/vpns")
+def list_vpns():
+    force = request.args.get("refresh") == "1"
+    now = time.time()
+    active_profs = [prof for prof in VPN_PROFILES.values() if prof["proc"].poll() is None]
+    if not active_profs:
+        return jsonify({"vpns": []})
+
+    with _vpn_ping_lock:
+        cached = _vpn_ping_cache.get("data")
+        cached_at = _vpn_ping_cache.get("ts", 0.0)
+    if not force and cached is not None and (now - cached_at) < 15.0:
+        return jsonify({"vpns": cached})
+
+    with ThreadPoolExecutor(max_workers=min(8, len(active_profs))) as pool:
+        results = list(pool.map(_measure_vpn_ping, active_profs))
+
+    results.sort(key=lambda x: int(x["id"]))
+    with _vpn_ping_lock:
+        _vpn_ping_cache["data"] = results
+        _vpn_ping_cache["ts"] = time.time()
+    return jsonify({"vpns": results})
+
+
 @app.get("/healthz")
 def healthz():
     with process_lock:
         busy = is_busy
-    wp_alive = bool(_wireproxy_proc and _wireproxy_proc.poll() is None)
+    wp_alive = any(prof["proc"].poll() is None for prof in VPN_PROFILES.values())
     return jsonify({
         "status": "ok",
         "busy": busy,
         "wireproxy": wp_alive,
+        "vpn_count": len(VPN_PROFILES),
+        "storage_max_downloads": STORAGE_MAX_DOWNLOADS,
         "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
         "scratch_weather": {
             "enabled": bool(os.environ.get("SCRATCH_PROJECT_ID", "").strip()),
@@ -1092,6 +1246,7 @@ def get_video_info():
 
     payload = request.get_json(silent=True) or {}
     url = (payload.get("url") or "").strip()
+    vpn_id = str(payload.get("vpn") or "").strip()
     ok, err = is_safe_public_url(url)
     if not ok:
         return jsonify({"error": err}), 400
@@ -1103,7 +1258,7 @@ def get_video_info():
         "noplaylist": True,
         "socket_timeout": 15,
     }
-    apply_proxy_if_needed(ydl_opts, url)
+    apply_proxy_if_needed(ydl_opts, url, vpn_id)
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -1130,6 +1285,7 @@ def start_download():
     payload = request.get_json(silent=True) or {}
     url = (payload.get("url") or "").strip()
     preset = payload.get("preset", "best_mp4")
+    vpn_id = str(payload.get("vpn") or "").strip()
 
     ok, err = is_safe_public_url(url)
     if not ok:
@@ -1145,7 +1301,7 @@ def start_download():
         JOBS[job_id] = DownloadJob(job_id=job_id)
 
     try:
-        executor.submit(run_download_job, job_id, url, preset)
+        executor.submit(run_download_job, job_id, url, preset, vpn_id)
     except Exception as exc:
         with process_lock:
             is_busy = False

@@ -177,17 +177,19 @@ def _ping_level_info(ping_ms: int | None) -> tuple[int, str, str]:
 
 
 def _measure_active_ping() -> int | None:
-    start = time.perf_counter()
-    try:
-        resp = requests.get(
-            "https://www.google.com/generate_204",
-            proxies={"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"},
-            timeout=4.0,
-        )
-        if resp.status_code < 500:
-            return max(1, int((time.perf_counter() - start) * 1000))
-    except Exception:
-        pass
+    for attempt in range(2):
+        start = time.perf_counter()
+        try:
+            resp = requests.get(
+                "https://www.google.com/generate_204",
+                proxies={"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"},
+                timeout=6.0,
+            )
+            if resp.status_code < 500:
+                return max(1, int((time.perf_counter() - start) * 1000))
+        except Exception:
+            if attempt == 0:
+                time.sleep(1.0)
     return None
 
 
@@ -253,7 +255,7 @@ def switch_wireproxy(vpn_id: str) -> None:
             except OSError:
                 time.sleep(0.2)
 
-        time.sleep(0.8)  # WireGuard 初回ハンドシェイク余裕
+        time.sleep(1.5)  # WireGuard 初回ハンドシェイク余裕
         _wireproxy_error = ""
         YTDLP_PROXY = "socks5h://127.0.0.1:1080"
 
@@ -1258,9 +1260,16 @@ def select_vpn():
     if vpn_id not in VPN_PROFILES:
         return jsonify({"error": "指定された VPN サーバーが見つかりません。"}), 404
 
+    _wireproxy_logs.clear()
     switch_wireproxy(vpn_id)
     ping_ms = _measure_active_ping()
     level, status_text, color = _ping_level_info(ping_ms)
+    if ping_ms is None:
+        logs_joined = " ".join(_wireproxy_logs)
+        if "Received handshake response" not in logs_joined:
+            status_text = "接続不可(鍵/応答なし)"
+        else:
+            status_text = "接続不可(DNS/通信不可)"
     return jsonify({
         "active": _active_vpn_id,
         "ping_ms": ping_ms,

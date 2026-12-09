@@ -205,6 +205,14 @@
         <select id="vpn-select"></select>
         <span id="vpn-badge" style="font-size: 0.8rem; font-weight: 600; padding: 0.25rem 0.65rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2);"></span>
         <button id="vpn-refresh-btn" type="button" style="padding: 0.45rem 0.75rem; font-size: 0.8rem; background: #334155;">速度更新</button>
+        <button id="vpn-check-all-btn" type="button" style="padding: 0.45rem 0.75rem; font-size: 0.8rem; background: #1e40af;">全サーバー計測</button>
+      </div>
+      <div id="vpn-list-wrap" style="display: none; margin-bottom: 1rem; padding: 0.75rem; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2);">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; font-size: 0.8rem; color: var(--muted);">
+          <span id="vpn-list-summary">全サーバー接続状況</span>
+          <button id="vpn-list-close-btn" type="button" style="padding: 0.2rem 0.55rem; font-size: 0.75rem; background: #334155;">閉じる</button>
+        </div>
+        <div id="vpn-list-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.45rem;"></div>
       </div>
 
       <form id="info-form" class="input-row">
@@ -267,7 +275,13 @@
     const vpnSelect = document.getElementById("vpn-select");
     const vpnBadge = document.getElementById("vpn-badge");
     const vpnRefreshBtn = document.getElementById("vpn-refresh-btn");
+    const vpnCheckAllBtn = document.getElementById("vpn-check-all-btn");
+    const vpnListWrap = document.getElementById("vpn-list-wrap");
+    const vpnListSummary = document.getElementById("vpn-list-summary");
+    const vpnListGrid = document.getElementById("vpn-list-grid");
+    const vpnListCloseBtn = document.getElementById("vpn-list-close-btn");
     let vpnListData = [];
+    let checkingAllVpns = false;
     const infoForm = document.getElementById("info-form");
     const urlInput = document.getElementById("video-url");
     const fetchBtn = document.getElementById("fetch-btn");
@@ -290,20 +304,150 @@
 
     let currentUrl = "";
 
-    function updateVpnBadge() {
-      const selected = vpnListData.find(v => v.id === vpnSelect.value);
-      if (!selected) return;
-      const pingText = selected.ping_ms !== null ? `${selected.ping_ms}ms` : "応答なし";
-      vpnBadge.textContent = `● ${selected.status_text} (${pingText})`;
-      vpnBadge.style.color = selected.color;
-      vpnBadge.style.borderColor = selected.color;
+    function renderVpnBadge(info) {
+      if (!info) return;
+      if (info.status_text === "待機中") {
+        vpnBadge.textContent = "● 待機中";
+        vpnBadge.style.color = info.color;
+        vpnBadge.style.borderColor = info.color;
+        return;
+      }
+      const pingText = info.ping_ms !== null ? `${info.ping_ms}ms` : "応答なし";
+      vpnBadge.textContent = `● ${info.status_text} (${pingText})`;
+      vpnBadge.style.color = info.color;
+      vpnBadge.style.borderColor = info.color;
     }
 
-    async function loadVpns(force = false) {
+    function renderVpnListGrid(checkingId = "") {
+      if (!vpnListData.length) return;
+      vpnListGrid.innerHTML = vpnListData.map(v => {
+        const isCurrent = v.id === vpnSelect.value;
+        const isChecking = v.id === checkingId;
+        let badgeText = "● 待機中";
+        let badgeColor = v.color || "#94a3b8";
+        if (isChecking) {
+          badgeText = "● 計測中...";
+          badgeColor = "#93c5fd";
+        } else if (v.status_text && v.status_text !== "待機中") {
+          const pingStr = v.ping_ms !== null && v.ping_ms !== undefined ? `${v.ping_ms}ms` : "応答なし";
+          badgeText = `● ${v.status_text} (${pingStr})`;
+        }
+        const border = isCurrent ? "1px solid #3b82f6" : "1px solid var(--border)";
+        const activeTag = isCurrent ? `<span style="font-size:0.7rem;color:#93c5fd;margin-left:0.3rem;">(選択中)</span>` : "";
+        return `<button type="button" data-vpn-id="${v.id}" class="vpn-item-btn" style="text-align:left;padding:0.45rem 0.6rem;border-radius:8px;border:${border};background:var(--surface);color:var(--text);font-weight:500;font-size:0.8rem;display:flex;justify-content:space-between;align-items:center;gap:0.4rem;" ${checkingAllVpns ? "disabled" : ""}>
+          <span>${v.label}${activeTag}</span>
+          <span style="color:${badgeColor};font-weight:600;white-space:nowrap;">${badgeText}</span>
+        </button>`;
+      }).join("");
+      vpnListGrid.querySelectorAll(".vpn-item-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          if (checkingAllVpns) return;
+          const id = btn.getAttribute("data-vpn-id");
+          if (id) {
+            vpnSelect.value = id;
+            switchAndMeasureVpn(id);
+          }
+        });
+      });
+    }
+
+    async function switchAndMeasureVpn(vpnId) {
+      vpnSelect.disabled = true;
+      vpnRefreshBtn.disabled = true;
+      vpnCheckAllBtn.disabled = true;
+      vpnBadge.textContent = "● 接続・計測中...";
+      vpnBadge.style.color = "#93c5fd";
+      vpnBadge.style.borderColor = "#3b82f6";
+      try {
+        const res = await fetch("/api/vpns/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ vpn: vpnId })
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) throw new Error(data.error || "切替失敗");
+        renderVpnBadge(data);
+        const item = vpnListData.find(v => v.id === vpnId);
+        if (item) {
+          item.ping_ms = data.ping_ms;
+          item.status_text = data.status_text;
+          item.color = data.color;
+        }
+        if (vpnListWrap.style.display !== "none") {
+          renderVpnListGrid();
+        }
+      } catch (err) {
+        vpnBadge.textContent = `● ${err.message}`;
+        vpnBadge.style.color = "#ef4444";
+        vpnBadge.style.borderColor = "#ef4444";
+      } finally {
+        if (!checkingAllVpns) {
+          vpnSelect.disabled = false;
+          vpnRefreshBtn.disabled = false;
+          vpnCheckAllBtn.disabled = false;
+        }
+      }
+    }
+
+    async function checkAllVpns() {
+      if (checkingAllVpns || !vpnListData.length) return;
+      checkingAllVpns = true;
+      const originalVpnId = vpnSelect.value;
+      vpnSelect.disabled = true;
+      vpnRefreshBtn.disabled = true;
+      vpnCheckAllBtn.disabled = true;
+      vpnListWrap.style.display = "block";
+
+      let okCount = 0;
+      for (let i = 0; i < vpnListData.length; i++) {
+        const v = vpnListData[i];
+        vpnListSummary.textContent = `全サーバー計測中 (${i + 1}/${vpnListData.length}: ${v.label})...`;
+        renderVpnListGrid(v.id);
+        try {
+          const res = await fetch("/api/vpns/select", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ vpn: v.id })
+          });
+          const data = await parseJsonSafe(res);
+          if (!res.ok) throw new Error(data.error || "計測失敗");
+          v.ping_ms = data.ping_ms;
+          v.status_text = data.status_text;
+          v.color = data.color;
+          if (data.ping_ms !== null && data.ping_ms !== undefined) okCount++;
+        } catch (err) {
+          v.ping_ms = null;
+          v.status_text = err.message || "計測失敗";
+          v.color = "#ef4444";
+        }
+      }
+
+      if (originalVpnId && vpnListData.some(v => v.id === originalVpnId)) {
+        vpnListSummary.textContent = `元のサーバー (${vpnListData.find(v => v.id === originalVpnId).label}) に戻しています...`;
+        vpnSelect.value = originalVpnId;
+        try {
+          const res = await fetch("/api/vpns/select", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ vpn: originalVpnId })
+          });
+          const data = await parseJsonSafe(res);
+          if (res.ok) renderVpnBadge(data);
+        } catch (_) {}
+      }
+
+      checkingAllVpns = false;
+      vpnSelect.disabled = false;
+      vpnRefreshBtn.disabled = false;
+      vpnCheckAllBtn.disabled = false;
+      vpnListSummary.textContent = `計測完了: ${okCount}/${vpnListData.length} サーバー接続可能（クリックで切替）`;
+      renderVpnListGrid();
+    }
+
+    async function loadVpns() {
       try {
         vpnRefreshBtn.disabled = true;
-        const prevVal = vpnSelect.value;
-        const res = await fetch(force ? "/api/vpns?refresh=1" : "/api/vpns");
+        const res = await fetch("/api/vpns");
         const data = await res.json();
         vpnListData = data.vpns || [];
         if (vpnListData.length >= 1) {
@@ -314,17 +458,14 @@
           }
           vpnSelect.innerHTML = Object.entries(groups)
             .map(([cname, items]) => {
-              const opts = items.map(v => {
-                const p = v.ping_ms !== null ? `${v.ping_ms}ms` : "不可";
-                return `<option value="${v.id}">${v.label} — ${p} [${v.status_text}]</option>`;
-              }).join("");
+              const opts = items.map(v => `<option value="${v.id}">${v.label}</option>`).join("");
               return `<optgroup label="${cname}">${opts}</optgroup>`;
             })
             .join("");
-          if (prevVal && vpnListData.some(v => v.id === prevVal)) {
-            vpnSelect.value = prevVal;
+          if (data.active && vpnListData.some(v => v.id === data.active)) {
+            vpnSelect.value = data.active;
           }
-          updateVpnBadge();
+          renderVpnBadge(vpnListData.find(v => v.id === vpnSelect.value));
           vpnRow.style.display = "flex";
         }
       } catch (_) {
@@ -333,9 +474,11 @@
       }
     }
 
-    vpnSelect.addEventListener("change", updateVpnBadge);
-    vpnRefreshBtn.addEventListener("click", () => loadVpns(true));
-    loadVpns(false);
+    vpnSelect.addEventListener("change", () => switchAndMeasureVpn(vpnSelect.value));
+    vpnRefreshBtn.addEventListener("click", () => switchAndMeasureVpn(vpnSelect.value));
+    vpnCheckAllBtn.addEventListener("click", checkAllVpns);
+    vpnListCloseBtn.addEventListener("click", () => { vpnListWrap.style.display = "none"; });
+    loadVpns();
     let currentJobId = "";
     let pollTimer = null;
 

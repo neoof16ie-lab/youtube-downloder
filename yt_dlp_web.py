@@ -651,7 +651,12 @@ def fetch_open_meteo(lat: float, lon: float) -> tuple[int, float]:
 
 def _run_scratch_loop() -> None:
     global _scratch_running, _scratch_error
+    import warnings
     import scratchattach as sa
+    try:
+        warnings.filterwarnings("ignore", category=sa.LoginDataWarning)
+    except Exception:
+        pass
 
     project_id = os.environ.get("SCRATCH_PROJECT_ID", "").strip()
     username = os.environ.get("SCRATCH_USERNAME", "").strip()
@@ -715,7 +720,14 @@ def _run_scratch_loop() -> None:
             _scratch_running = True
             _scratch_error = ""
             print(f"[scratch_weather] listening on project {project_id}", flush=True)
-            events.start()
+            try:
+                events.start(thread=False)
+            finally:
+                try:
+                    events.stop()
+                except Exception:
+                    pass
+            time.sleep(10)
         except Exception as exc:
             _scratch_running = False
             _scratch_error = str(exc)

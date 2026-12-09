@@ -152,31 +152,15 @@ def _normalize_wg_conf(raw: str, socks_port: int = 1080) -> str:
 
     cleaned: list[str] = []
     skip_socks = False
-    has_dns = False
     for ln in lines:
         if ln.startswith("["):
             skip_socks = ln.lower().startswith("[socks5]")
         if skip_socks:
             continue
-        low = ln.lower()
-        if low.startswith("dns") and "=" in ln:
-            cleaned.append("DNS = 1.1.1.1, 8.8.8.8")
-            has_dns = True
-        elif low.startswith("allowedips") and "=" in ln:
+        if ln.lower().startswith("allowedips") and "=" in ln:
             cleaned.append("AllowedIPs = 0.0.0.0/0")
         else:
             cleaned.append(ln)
-
-    if not has_dns:
-        # [Interface] の直後に DNS を補完
-        out: list[str] = []
-        inserted = False
-        for ln in cleaned:
-            out.append(ln)
-            if not inserted and ln.lower() == "[interface]":
-                out.append("DNS = 1.1.1.1, 8.8.8.8")
-                inserted = True
-        cleaned = out
 
     cleaned.append("[Socks5]")
     cleaned.append(f"BindAddress = 127.0.0.1:{socks_port}")
@@ -203,7 +187,7 @@ def _measure_active_ping() -> int | None:
         try:
             resp = requests.get(
                 "https://www.google.com/generate_204",
-                proxies={"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"},
+                proxies={"http": "socks5://127.0.0.1:1080", "https": "socks5://127.0.0.1:1080"},
                 timeout=6.0,
             )
             if resp.status_code < 500:
@@ -298,7 +282,7 @@ def switch_wireproxy(vpn_id: str) -> None:
 
         time.sleep(1.5)  # WireGuard 初回ハンドシェイク余裕
         _wireproxy_error = ""
-        YTDLP_PROXY = "socks5h://127.0.0.1:1080"
+        YTDLP_PROXY = "socks5://127.0.0.1:1080"
 
 
 def init_vpn_profiles() -> None:

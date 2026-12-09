@@ -25,6 +25,12 @@ import uuid
 
 from flask import Flask, jsonify, make_response, render_template, render_template_string, request, send_file
 import requests
+
+try:
+    import urllib3.util.connection as _urllib3_cn
+    _urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+except Exception:
+    pass
 import yt_dlp
 
 BASE_DIR = Path(__file__).resolve().parent

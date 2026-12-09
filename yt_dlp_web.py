@@ -77,6 +77,7 @@ _vpn_last_status: dict[str, dict] = {}
 _wireproxy_proc: subprocess.Popen | None = None
 _wireproxy_bin: Path | None = None
 _wireproxy_error: str = ""
+_last_ping_error: str = ""
 _wireproxy_logs: deque[str] = deque(maxlen=20)
 
 
@@ -152,15 +153,30 @@ def _normalize_wg_conf(raw: str, socks_port: int = 1080) -> str:
 
     cleaned: list[str] = []
     skip_socks = False
+    has_mtu = False
     for ln in lines:
         if ln.startswith("["):
             skip_socks = ln.lower().startswith("[socks5]")
         if skip_socks:
             continue
-        if ln.lower().startswith("allowedips") and "=" in ln:
+        low = ln.lower()
+        if low.startswith("allowedips") and "=" in ln:
             cleaned.append("AllowedIPs = 0.0.0.0/0")
+        elif low.startswith("mtu") and "=" in ln:
+            cleaned.append("MTU = 1280")
+            has_mtu = True
         else:
             cleaned.append(ln)
+
+    if not has_mtu:
+        out: list[str] = []
+        inserted = False
+        for ln in cleaned:
+            out.append(ln)
+            if not inserted and ln.lower() == "[interface]":
+                out.append("MTU = 1280")
+                inserted = True
+        cleaned = out
 
     cleaned.append("[Socks5]")
     cleaned.append(f"BindAddress = 127.0.0.1:{socks_port}")
@@ -182,6 +198,7 @@ def _ping_level_info(ping_ms: int | None) -> tuple[int, str, str]:
 
 
 def _measure_active_ping() -> int | None:
+    global _last_ping_error
     for attempt in range(2):
         start = time.perf_counter()
         try:
@@ -191,8 +208,11 @@ def _measure_active_ping() -> int | None:
                 timeout=6.0,
             )
             if resp.status_code < 500:
+                _last_ping_error = ""
                 return max(1, int((time.perf_counter() - start) * 1000))
-        except Exception:
+            _last_ping_error = f"HTTP {resp.status_code}"
+        except Exception as e:
+            _last_ping_error = f"{type(e).__name__}: {e}"
             if attempt == 0:
                 time.sleep(1.0)
     return None
@@ -870,12 +890,14 @@ def apply_proxy_if_needed(ydl_opts: dict, url: str, vpn_id: str = "") -> None:
         return
     if YTDLP_PROXY_DOMAINS == "*":
         ydl_opts["proxy"] = proxy_url
+        ydl_opts["force_ipv4"] = True
         return
 
     host = (urlparse(url).hostname or "").lower()
     domains = [d.strip().lower() for d in YTDLP_PROXY_DOMAINS.split(",") if d.strip()]
     if any(host == d or host.endswith(f".{d}") for d in domains):
         ydl_opts["proxy"] = proxy_url
+        ydl_opts["force_ipv4"] = True
 
 
 def sanitize_filename(name: str) -> str:
@@ -1316,6 +1338,7 @@ def healthz():
         "active_vpn": _active_vpn_id,
         "vpn_count": len(VPN_PROFILES),
         "wireproxy_logs": list(_wireproxy_logs)[-5:],
+        "last_ping_error": _last_ping_error,
         "storage_max_downloads": STORAGE_MAX_DOWNLOADS,
         "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
         "scratch_weather": {

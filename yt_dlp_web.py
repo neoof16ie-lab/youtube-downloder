@@ -152,11 +152,31 @@ def _normalize_wg_conf(raw: str, socks_port: int = 1080) -> str:
 
     cleaned: list[str] = []
     skip_socks = False
+    has_dns = False
     for ln in lines:
         if ln.startswith("["):
             skip_socks = ln.lower().startswith("[socks5]")
-        if not skip_socks:
+        if skip_socks:
+            continue
+        low = ln.lower()
+        if low.startswith("dns") and "=" in ln:
+            cleaned.append("DNS = 1.1.1.1, 8.8.8.8")
+            has_dns = True
+        elif low.startswith("allowedips") and "=" in ln:
+            cleaned.append("AllowedIPs = 0.0.0.0/0")
+        else:
             cleaned.append(ln)
+
+    if not has_dns:
+        # [Interface] の直後に DNS を補完
+        out: list[str] = []
+        inserted = False
+        for ln in cleaned:
+            out.append(ln)
+            if not inserted and ln.lower() == "[interface]":
+                out.append("DNS = 1.1.1.1, 8.8.8.8")
+                inserted = True
+        cleaned = out
 
     cleaned.append("[Socks5]")
     cleaned.append(f"BindAddress = 127.0.0.1:{socks_port}")
@@ -1311,6 +1331,7 @@ def healthz():
         "wireproxy": wp_alive,
         "active_vpn": _active_vpn_id,
         "vpn_count": len(VPN_PROFILES),
+        "wireproxy_logs": list(_wireproxy_logs)[-5:],
         "storage_max_downloads": STORAGE_MAX_DOWNLOADS,
         "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
         "scratch_weather": {

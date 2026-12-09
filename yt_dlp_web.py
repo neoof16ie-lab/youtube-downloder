@@ -73,6 +73,7 @@ COUNTRY_NAMES = {
 VPN_PROFILES: dict[str, dict] = {}
 _vpn_switch_lock = threading.Lock()
 _active_vpn_id: str = ""
+_vpn_last_status: dict[str, dict] = {}
 _wireproxy_proc: subprocess.Popen | None = None
 _wireproxy_bin: Path | None = None
 _wireproxy_error: str = ""
@@ -191,6 +192,26 @@ def _measure_active_ping() -> int | None:
             if attempt == 0:
                 time.sleep(1.0)
     return None
+
+
+def _record_vpn_status(vpn_id: str, ping_ms: int | None) -> dict:
+    level, status_text, color = _ping_level_info(ping_ms)
+    if ping_ms is None:
+        logs_joined = " ".join(_wireproxy_logs)
+        if "Received handshake response" not in logs_joined:
+            status_text = "接続不可(鍵/応答なし)"
+        else:
+            status_text = "接続不可(DNS/通信不可)"
+    entry = {
+        "ping_ms": ping_ms,
+        "level": level,
+        "status_text": status_text,
+        "color": color,
+        "checked_at": int(time.time()),
+    }
+    if vpn_id:
+        _vpn_last_status[vpn_id] = entry
+    return entry
 
 
 def switch_wireproxy(vpn_id: str) -> None:
@@ -1226,12 +1247,18 @@ def list_vpns():
         return jsonify({"vpns": [], "active": ""})
 
     active_ping = _measure_active_ping() if (_wireproxy_proc and _wireproxy_proc.poll() is None) else None
+    if _active_vpn_id:
+        _record_vpn_status(_active_vpn_id, active_ping)
+
     results = []
     for prof in sorted(VPN_PROFILES.values(), key=lambda x: int(x["id"])):
         is_active = prof["id"] == _active_vpn_id
-        if is_active:
-            level, status_text, color = _ping_level_info(active_ping)
-            ping_ms = active_ping
+        cached = _vpn_last_status.get(prof["id"])
+        if cached:
+            level = cached["level"]
+            status_text = cached["status_text"]
+            color = cached["color"]
+            ping_ms = cached["ping_ms"]
         else:
             level, status_text, color = 0, "待機中", "#94a3b8"
             ping_ms = None
@@ -1263,19 +1290,13 @@ def select_vpn():
     _wireproxy_logs.clear()
     switch_wireproxy(vpn_id)
     ping_ms = _measure_active_ping()
-    level, status_text, color = _ping_level_info(ping_ms)
-    if ping_ms is None:
-        logs_joined = " ".join(_wireproxy_logs)
-        if "Received handshake response" not in logs_joined:
-            status_text = "接続不可(鍵/応答なし)"
-        else:
-            status_text = "接続不可(DNS/通信不可)"
+    info = _record_vpn_status(_active_vpn_id, ping_ms)
     return jsonify({
         "active": _active_vpn_id,
-        "ping_ms": ping_ms,
-        "level": level,
-        "status_text": status_text,
-        "color": color,
+        "ping_ms": info["ping_ms"],
+        "level": info["level"],
+        "status_text": info["status_text"],
+        "color": info["color"],
     })
 
 

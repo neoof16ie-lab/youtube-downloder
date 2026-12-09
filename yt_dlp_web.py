@@ -25,12 +25,6 @@ import uuid
 
 from flask import Flask, jsonify, make_response, render_template, render_template_string, request, send_file
 import requests
-
-try:
-    import urllib3.util.connection as _urllib3_cn
-    _urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
-except Exception:
-    pass
 import yt_dlp
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -159,30 +153,11 @@ def _normalize_wg_conf(raw: str, socks_port: int = 1080) -> str:
 
     cleaned: list[str] = []
     skip_socks = False
-    has_mtu = False
     for ln in lines:
         if ln.startswith("["):
             skip_socks = ln.lower().startswith("[socks5]")
-        if skip_socks:
-            continue
-        low = ln.lower()
-        if low.startswith("allowedips") and "=" in ln:
-            cleaned.append("AllowedIPs = 0.0.0.0/0")
-        elif low.startswith("mtu") and "=" in ln:
-            cleaned.append("MTU = 1280")
-            has_mtu = True
-        else:
+        if not skip_socks:
             cleaned.append(ln)
-
-    if not has_mtu:
-        out: list[str] = []
-        inserted = False
-        for ln in cleaned:
-            out.append(ln)
-            if not inserted and ln.lower() == "[interface]":
-                out.append("MTU = 1280")
-                inserted = True
-        cleaned = out
 
     cleaned.append("[Socks5]")
     cleaned.append(f"BindAddress = 127.0.0.1:{socks_port}")
@@ -210,7 +185,7 @@ def _measure_active_ping() -> int | None:
         try:
             resp = requests.get(
                 "https://www.google.com/generate_204",
-                proxies={"http": "socks5://127.0.0.1:1080", "https": "socks5://127.0.0.1:1080"},
+                proxies={"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"},
                 timeout=6.0,
             )
             if resp.status_code < 500:
@@ -308,7 +283,7 @@ def switch_wireproxy(vpn_id: str) -> None:
 
         time.sleep(1.5)  # WireGuard 初回ハンドシェイク余裕
         _wireproxy_error = ""
-        YTDLP_PROXY = "socks5://127.0.0.1:1080"
+        YTDLP_PROXY = "socks5h://127.0.0.1:1080"
 
 
 def init_vpn_profiles() -> None:
@@ -908,14 +883,12 @@ def apply_proxy_if_needed(ydl_opts: dict, url: str, vpn_id: str = "") -> None:
         return
     if YTDLP_PROXY_DOMAINS == "*":
         ydl_opts["proxy"] = proxy_url
-        ydl_opts["force_ipv4"] = True
         return
 
     host = (urlparse(url).hostname or "").lower()
     domains = [d.strip().lower() for d in YTDLP_PROXY_DOMAINS.split(",") if d.strip()]
     if any(host == d or host.endswith(f".{d}") for d in domains):
         ydl_opts["proxy"] = proxy_url
-        ydl_opts["force_ipv4"] = True
 
 
 def sanitize_filename(name: str) -> str:
@@ -1294,8 +1267,15 @@ def list_vpns():
     if _active_vpn_id:
         _record_vpn_status(_active_vpn_id, active_ping)
 
-    results = []
+    # 国別に1つだけ代表サーバーを返す
+    seen_countries: dict[str, dict] = {}
     for prof in sorted(VPN_PROFILES.values(), key=lambda x: int(x["id"])):
+        cc = prof["country"]
+        if cc not in seen_countries or prof["id"] == _active_vpn_id:
+            seen_countries[cc] = prof
+
+    results = []
+    for prof in sorted(seen_countries.values(), key=lambda x: int(x["id"])):
         is_active = prof["id"] == _active_vpn_id
         cached = _vpn_last_status.get(prof["id"])
         if cached:
@@ -1308,7 +1288,7 @@ def list_vpns():
             ping_ms = None
         results.append({
             "id": prof["id"],
-            "label": prof["label"],
+            "label": prof["country_name"],
             "country": prof["country"],
             "country_name": prof["country_name"],
             "active": is_active,
@@ -1424,7 +1404,7 @@ def start_download():
 
     with process_lock:
         if is_busy:
-            return jsonify({"error": "現在ほかのユーザーが処理中です。完了とメモリ解放までお待ちください。"}), 503
+            return jsonify({"error": "現在ほかのユーザーが処理中です。完了までお待ちください。"}), 503
         is_busy = True
 
     job_id = uuid.uuid4().hex

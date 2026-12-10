@@ -318,9 +318,15 @@
         });
         const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "切替失敗");
+        if (data.active && data.active !== vpnId) {
+          const opt = vpnSelect.querySelector(`option[value="${vpnId}"]`);
+          if (opt) opt.value = data.active;
+          vpnSelect.value = data.active;
+        }
         renderVpnBadge(data);
-        const item = vpnListData.find(v => v.id === vpnId);
+        const item = vpnListData.find(v => v.id === vpnId || v.id === data.active);
         if (item) {
+          if (data.active) item.id = data.active;
           item.ping_ms = data.ping_ms;
           item.status_text = data.status_text;
           item.color = data.color;

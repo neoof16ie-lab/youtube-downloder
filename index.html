@@ -201,7 +201,7 @@
       <p class="subtitle">URLを入力して動画を取得し、storage.to にアップロードして共有リンク（7日間有効）を発行します。</p>
 
       <div id="vpn-row" style="display: none; margin-bottom: 0.9rem; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
-        <label for="vpn-select" style="font-size: 0.86rem; color: var(--muted);">接続地域 (VPN):</label>
+        <label for="vpn-select" style="font-size: 0.86rem; color: var(--muted);">サーバー接続地域:</label>
         <select id="vpn-select"></select>
         <span id="vpn-badge" style="font-size: 0.8rem; font-weight: 600; padding: 0.25rem 0.65rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2);"></span>
         <button id="vpn-refresh-btn" type="button" style="padding: 0.45rem 0.75rem; font-size: 0.8rem; background: #334155;">速度更新</button>
@@ -259,6 +259,7 @@
     <p class="footer-note">
       最大ファイルサイズ: {{ max_mb }}MB / 保存先: storage.to（有効期限 {{ expiry_days }}日）<br />
       対象サイトの利用規約および著作権法を遵守してご利用ください。
+      なお、このサイトで発行されたリンクは管理されています。管理者はこのサイトで発行されたリンクについていかなる操作をすることができるものとします。
     </p>
   </div>
 

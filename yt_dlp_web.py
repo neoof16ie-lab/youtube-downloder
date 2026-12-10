@@ -178,15 +178,15 @@ def _ping_level_info(ping_ms: int | None) -> tuple[int, str, str]:
     return 1, "非常に遅い", "#ef4444"
 
 
-def _measure_active_ping() -> int | None:
+def _measure_active_ping(attempts: int = 2, timeout: float = 6.0) -> int | None:
     global _last_ping_error
-    for attempt in range(2):
+    for attempt in range(attempts):
         start = time.perf_counter()
         try:
             resp = requests.get(
                 "https://www.google.com/generate_204",
                 proxies={"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"},
-                timeout=6.0,
+                timeout=timeout,
             )
             if resp.status_code < 500:
                 _last_ping_error = ""
@@ -194,7 +194,7 @@ def _measure_active_ping() -> int | None:
             _last_ping_error = f"HTTP {resp.status_code}"
         except Exception as e:
             _last_ping_error = f"{type(e).__name__}: {e}"
-            if attempt == 0:
+            if attempt + 1 < attempts:
                 time.sleep(1.0)
     return None
 
@@ -326,6 +326,14 @@ def init_vpn_profiles() -> None:
     atexit.register(lambda: _wireproxy_proc.terminate() if _wireproxy_proc else None)
     first_id = next(iter(VPN_PROFILES))
     switch_wireproxy(first_id)
+
+    def _boot_failover() -> None:
+        ping = _measure_active_ping(attempts=1, timeout=4.0)
+        _record_vpn_status(first_id, ping)
+        if ping is None:
+            select_country_with_failover(first_id)
+
+    threading.Thread(target=_boot_failover, daemon=True).start()
 
 
 try:
@@ -1300,6 +1308,30 @@ def list_vpns():
     return jsonify({"vpns": results, "active": _active_vpn_id})
 
 
+def select_country_with_failover(vpn_id: str) -> tuple[str, int | None]:
+    if vpn_id not in VPN_PROFILES:
+        return _active_vpn_id, None
+    target_country = VPN_PROFILES[vpn_id]["country"]
+    same_country = [
+        p["id"]
+        for p in sorted(VPN_PROFILES.values(), key=lambda x: int(x["id"]))
+        if p["country"] == target_country
+    ]
+    candidates = [vpn_id] + [cid for cid in same_country if cid != vpn_id]
+    last_id = vpn_id
+    for idx, cand_id in enumerate(candidates):
+        last_id = cand_id
+        _wireproxy_logs.clear()
+        switch_wireproxy(cand_id)
+        ping_ms = _measure_active_ping(attempts=1, timeout=4.0)
+        _record_vpn_status(cand_id, ping_ms)
+        if ping_ms is not None:
+            if idx > 0:
+                print(f"[vpn] failover succeeded on {VPN_PROFILES[cand_id]['label']} (slot {cand_id}, {ping_ms}ms)", flush=True)
+            return cand_id, ping_ms
+    return last_id, None
+
+
 @app.post("/api/vpns/select")
 def select_vpn():
     with process_lock:
@@ -1311,9 +1343,7 @@ def select_vpn():
     if vpn_id not in VPN_PROFILES:
         return jsonify({"error": "指定された VPN サーバーが見つかりません。"}), 404
 
-    _wireproxy_logs.clear()
-    switch_wireproxy(vpn_id)
-    ping_ms = _measure_active_ping()
+    _, ping_ms = select_country_with_failover(vpn_id)
     info = _record_vpn_status(_active_vpn_id, ping_ms)
     return jsonify({
         "active": _active_vpn_id,
@@ -1404,7 +1434,7 @@ def start_download():
 
     with process_lock:
         if is_busy:
-            return jsonify({"error": "現在ほかのユーザーが処理中です。完了までお待ちください。"}), 503
+            return jsonify({"error": "現在ほかのユーザーが処理中です。完了とメモリ解放までお待ちください。"}), 503
         is_busy = True
 
     job_id = uuid.uuid4().hex

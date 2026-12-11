@@ -201,7 +201,7 @@
       <p class="subtitle">URLを入力して動画を取得し、storage.to にアップロードして共有リンク（7日間有効）を発行します。</p>
 
       <div id="vpn-row" style="display: none; margin-bottom: 0.9rem; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
-        <label for="vpn-select" style="font-size: 0.86rem; color: var(--muted);">サーバー接続地域:</label>
+        <label for="vpn-select" style="font-size: 0.86rem; color: var(--muted);">接続地域 (VPN):</label>
         <select id="vpn-select"></select>
         <span id="vpn-badge" style="font-size: 0.8rem; font-weight: 600; padding: 0.25rem 0.65rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2);"></span>
         <button id="vpn-refresh-btn" type="button" style="padding: 0.45rem 0.75rem; font-size: 0.8rem; background: #334155;">速度更新</button>
@@ -259,7 +259,6 @@
     <p class="footer-note">
       最大ファイルサイズ: {{ max_mb }}MB / 保存先: storage.to（有効期限 {{ expiry_days }}日）<br />
       対象サイトの利用規約および著作権法を遵守してご利用ください。
-      なお、このサイトで発行されたリンクは管理されています。管理者はその裁量により、リンクの変更、削除、停止などの措置を講じることができるものとします。
     </p>
   </div>
 
@@ -473,11 +472,13 @@
         currentJobId = jobId;
         cancelBtn.disabled = false;
 
+        let pollErrors = 0;
         pollTimer = setInterval(async () => {
           try {
             const stRes = await fetch(`/api/status/${jobId}`);
             const st = await parseJsonSafe(stRes);
             if (!stRes.ok) throw new Error(st.error || "状態取得エラー");
+            pollErrors = 0;
 
             progressFill.style.width = `${Math.min(100, st.progress || 0)}%`;
 
@@ -510,9 +511,10 @@
               clearInterval(pollTimer);
               currentJobId = "";
               progressWrap.style.display = "none";
-              setStatus("処理をキャンセルしました。", "info");
+              setStatus(st.error || "処理をキャンセルしました。", "info");
               downloadBtn.disabled = false;
               fetchBtn.disabled = false;
+              loadVpns();
             } else if (st.status === "error") {
               clearInterval(pollTimer);
               currentJobId = "";
@@ -522,6 +524,11 @@
               fetchBtn.disabled = false;
             }
           } catch (pollErr) {
+            pollErrors += 1;
+            if (pollErrors <= 10 && !/見つかりません/.test(pollErr.message || "")) {
+              progressStats.textContent = `通信再試行中 (${pollErrors}/10)...`;
+              return;
+            }
             clearInterval(pollTimer);
             currentJobId = "";
             setStatus(pollErr.message, "error");

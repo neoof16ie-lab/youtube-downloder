@@ -1,4 +1,4 @@
-import atexit
+mport atexit
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -1083,7 +1083,14 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
         job = JOBS[job_id]
         job.status = "downloading"
 
+    dl_started_at = time.monotonic()
+    low_speed_since: float | None = None
+    low_speed_cancelled = False
+    min_speed_bytes = 1_000_000  # 1 MB/s
+
     def progress_hook(d: dict) -> None:
+        nonlocal low_speed_since, low_speed_cancelled
+        now_m = time.monotonic()
         with jobs_lock:
             j = JOBS.get(job_id)
             if not j:
@@ -1098,7 +1105,20 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
                     j.progress = round((downloaded / total) * 100, 1)
                 j.speed = d.get("_speed_str", "").strip()
                 j.eta = d.get("_eta_str", "").strip()
+
+                spd = d.get("speed")
+                if spd is not None and (now_m - dl_started_at) >= 10.0:
+                    if spd < min_speed_bytes:
+                        if low_speed_since is None:
+                            low_speed_since = now_m
+                        elif (now_m - low_speed_since) >= 5.0:
+                            j.cancelled = True
+                            low_speed_cancelled = True
+                            raise DownloadCancelled("ダウンロード速度が 1 MB/s 未満のまま 5 秒経過したため自動キャンセルしました。")
+                    else:
+                        low_speed_since = None
             elif st == "finished":
+                low_speed_since = None
                 j.status = "processing"
                 j.progress = 99.0
 
@@ -1190,11 +1210,34 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
             job.share_url = uploaded.get("url", "")
             job.expires_at = uploaded.get("expires_at", "")
             job.human_size = uploaded.get("human_size", "")
-    except DownloadCancelled:
-        print(f"[{tag}] cancelled by user", flush=True)
+    except DownloadCancelled as exc:
+        msg = str(exc) or "キャンセルされました。"
+        print(f"[{tag}] cancelled: {msg}", flush=True)
+        if low_speed_cancelled and _active_vpn_id in VPN_PROFILES:
+            failed_id = _active_vpn_id
+            target_country = VPN_PROFILES[failed_id]["country"]
+            others = [
+                p["id"]
+                for p in sorted(VPN_PROFILES.values(), key=lambda x: int(x["id"]))
+                if p["country"] == target_country and p["id"] != failed_id
+            ]
+            switched_to = ""
+            for cand_id in others:
+                _wireproxy_logs.clear()
+                switch_wireproxy(cand_id)
+                ping_ms = _measure_active_ping(attempts=1, timeout=4.0)
+                _record_vpn_status(cand_id, ping_ms)
+                if ping_ms is not None:
+                    switched_to = f"{VPN_PROFILES[cand_id]['label']} ({ping_ms}ms)"
+                    print(f"[{tag}] low-speed failover -> {switched_to}", flush=True)
+                    break
+            if switched_to:
+                msg = f"{msg} 別の接続可能なサーバー（{switched_to}）へ切り替えました。"
+            elif others:
+                switch_wireproxy(failed_id)
         with jobs_lock:
             job.status = "cancelled"
-            job.error = "キャンセルされました。"
+            job.error = msg
     except Exception as exc:
         print(f"[{tag}] error: {exc}", flush=True)
         with jobs_lock:

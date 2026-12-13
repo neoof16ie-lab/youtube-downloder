@@ -1360,7 +1360,7 @@ def select_country_with_failover(vpn_id: str) -> tuple[str, int | None]:
         for p in sorted(VPN_PROFILES.values(), key=lambda x: int(x["id"]))
         if p["country"] == target_country
     ]
-    candidates = [vpn_id] + [cid for cid in same_country if cid != vpn_id]
+    candidates = same_country  # 常に若いスロット番号(1=自宅など)から優先接続
     last_id = vpn_id
     for idx, cand_id in enumerate(candidates):
         last_id = cand_id

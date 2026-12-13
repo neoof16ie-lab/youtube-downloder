@@ -743,20 +743,49 @@ def map_open_meteo_code(wmo_code: int) -> int:
     return 2
 
 
-def fetch_open_meteo(lat: float, lon: float) -> tuple[int, float]:
+OPEN_METEO_DAILY = (
+    "weather_code,temperature_2m_max,temperature_2m_min,sunrise,daylight_duration,sunset,"
+    "sunshine_duration,moonrise,moonset,moon_phase,uv_index_max,apparent_temperature_min,"
+    "apparent_temperature_max,wind_speed_10m_max,wind_gusts_10m_max,precipitation_probability_max,"
+    "precipitation_hours,precipitation_sum,snowfall_sum,rain_sum"
+)
+OPEN_METEO_HOURLY = (
+    "temperature_2m,pressure_msl,weather_code,precipitation_probability,precipitation,"
+    "apparent_temperature,dew_point_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,"
+    "snowfall,rain,snow_depth,cloud_cover"
+)
+OPEN_METEO_CURRENT = (
+    "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,wind_speed_10m,"
+    "wind_direction_10m,wind_gusts_10m,precipitation,rain,snowfall,weather_code,"
+    "cloud_cover,pressure_msl"
+)
+
+
+def fetch_open_meteo_raw(lat: float, lon: float) -> dict:
     url = (
         "https://api.open-meteo.com/v1/forecast?"
         + urllib.parse.urlencode({
             "latitude": f"{lat:.6f}",
             "longitude": f"{lon:.6f}",
-            "current_weather": "true",
+            "daily": OPEN_METEO_DAILY,
+            "hourly": OPEN_METEO_HOURLY,
+            "current": OPEN_METEO_CURRENT,
+            "timezone": "auto",
+            "forecast_days": "15",
+            "wind_speed_unit": "ms",
         })
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Scratch-Weather-Backend/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    cw = data["current_weather"]
-    return int(cw["weathercode"]), float(cw["temperature"])
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_open_meteo(lat: float, lon: float) -> tuple[int, float]:
+    data = fetch_open_meteo_raw(lat, lon)
+    cur = data.get("current") or data.get("current_weather") or {}
+    wcode = cur.get("weather_code", cur.get("weathercode", 0))
+    temp = cur.get("temperature_2m", cur.get("temperature", 0.0))
+    return int(wcode), float(temp)
 
 
 def _run_scratch_loop() -> None:

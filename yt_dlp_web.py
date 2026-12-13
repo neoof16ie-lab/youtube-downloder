@@ -3,6 +3,8 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import gc
+import hashlib
+import hmac
 import ipaddress
 import json
 import mimetypes
@@ -21,14 +23,90 @@ import urllib.error
 import urllib.parse
 from urllib.parse import urlparse
 import urllib.request
+import secrets
 import uuid
 
-from flask import Flask, jsonify, make_response, render_template, render_template_string, request, send_file
+from flask import Flask, jsonify, make_response, render_template, render_template_string, request, send_file, session
 import requests
 import yt_dlp
 
 BASE_DIR = Path(__file__).resolve().parent
 app = Flask(__name__, template_folder=str(BASE_DIR))
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
+_secret_seed = os.environ.get("FLASK_SECRET_KEY", "").strip() or (
+    hashlib.sha256(f"altare-admin:{ADMIN_USERNAME}:{ADMIN_PASSWORD}".encode()).hexdigest()
+    if ADMIN_PASSWORD
+    else secrets.token_hex(32)
+)
+app.secret_key = _secret_seed
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+FEATURE_FLAGS_PATH = BASE_DIR / "feature_flags.json"
+_feature_lock = threading.Lock()
+_feature_flags: dict[str, bool] = {"weather_enabled": True, "eew_enabled": True}
+
+
+def _load_feature_flags() -> None:
+    if not FEATURE_FLAGS_PATH.exists():
+        return
+    try:
+        raw = json.loads(FEATURE_FLAGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if "weather_enabled" in raw:
+                _feature_flags["weather_enabled"] = bool(raw["weather_enabled"])
+            if "eew_enabled" in raw:
+                _feature_flags["eew_enabled"] = bool(raw["eew_enabled"])
+    except Exception:
+        pass
+
+
+def _save_feature_flags() -> None:
+    try:
+        FEATURE_FLAGS_PATH.write_text(json.dumps(_feature_flags, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def is_weather_enabled() -> bool:
+    with _feature_lock:
+        return bool(_feature_flags.get("weather_enabled", True))
+
+
+def is_eew_enabled() -> bool:
+    with _feature_lock:
+        return bool(_feature_flags.get("eew_enabled", True))
+
+
+def set_feature_flags(weather_enabled: bool | None = None, eew_enabled: bool | None = None) -> dict[str, bool]:
+    with _feature_lock:
+        if weather_enabled is not None:
+            _feature_flags["weather_enabled"] = bool(weather_enabled)
+        if eew_enabled is not None:
+            _feature_flags["eew_enabled"] = bool(eew_enabled)
+        _save_feature_flags()
+        return dict(_feature_flags)
+
+
+def _check_admin_credentials(username: str, password: str) -> bool:
+    if not ADMIN_PASSWORD:
+        return False
+    u_ok = hmac.compare_digest(username.encode("utf-8"), ADMIN_USERNAME.encode("utf-8"))
+    p_ok = hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
+    return u_ok and p_ok
+
+
+def _is_admin_authenticated() -> bool:
+    if session.get("admin_auth") is True and ADMIN_PASSWORD:
+        return True
+    auth = request.authorization
+    if auth and auth.username is not None and auth.password is not None:
+        return _check_admin_credentials(auth.username, auth.password)
+    return False
+
+
+_load_feature_flags()
 
 # ==============================================================================
 # 環境変数設定
@@ -419,6 +497,7 @@ EEW_HTML = r"""<!DOCTYPE html>
       <div>
         <h1>地震情報・緊急地震速報モニター</h1>
         <a class="back" href="/">← 動画ダウンローダーへ戻る</a>
+        <a class="back" href="/admin" style="margin-left:0.9rem;">⚙ 管理設定</a>
       </div>
       <span id="mode-badge" class="badge">接続中...</span>
     </div>
@@ -429,8 +508,13 @@ EEW_HTML = r"""<!DOCTYPE html>
       try {
         const res = await fetch("/api/eew");
         const data = await res.json();
-        document.getElementById("mode-badge").textContent = `${data.mode} / 更新: ${new Date().toLocaleTimeString()}`;
+        const stateLabel = data.enabled === false ? "停止中" : data.mode;
+        document.getElementById("mode-badge").textContent = `${stateLabel} / 更新: ${new Date().toLocaleTimeString()}`;
         const list = document.getElementById("list");
+        if (data.enabled === false) {
+          list.innerHTML = "<p>地震モニターは管理者設定により現在オフになっています。</p>";
+          return;
+        }
         if (!data.events.length) {
           list.innerHTML = "<p>受信済みの地震情報はありません。</p>";
           return;
@@ -504,7 +588,47 @@ def _eew_parse_event(item: dict) -> dict | None:
     }
 
 
-def _eew_record_item(item: dict) -> None:
+_scratch_eq_queue: deque[str] = deque(maxlen=20)
+_scratch_eq_cond = threading.Condition()
+
+
+def _encode_scratch_eq(parsed: dict, item: dict) -> str:
+    code = int(parsed.get("code") or 0)
+    cancelled = bool(parsed.get("cancelled", False))
+    kind = "9" if cancelled else ("1" if code == 556 else "2")
+
+    max_scale = int(parsed.get("max_scale", -1))
+    scale_str = f"{max(0, min(99, max_scale)):02d}" if max_scale >= 0 else "00"
+
+    hypo = (item.get("earthquake") or {}).get("hypocenter") or {}
+    mag = hypo.get("magnitude", -1)
+    mag_str = f"{max(0, min(99, int(round(float(mag) * 10)))):02d}" if isinstance(mag, (int, float)) and mag >= 0 else "00"
+
+    depth = hypo.get("depth", -1)
+    if isinstance(depth, (int, float)) and depth == 0:
+        depth_str = "000"
+    elif isinstance(depth, (int, float)) and depth > 0:
+        depth_str = f"{max(1, min(998, int(depth))):03d}"
+    else:
+        depth_str = "999"
+
+    digits_time = re.sub(r"\D", "", str(parsed.get("time") or ""))
+    time_str = (digits_time + "0" * 14)[:14]
+    return f"{kind}{scale_str}{mag_str}{depth_str}{time_str}"
+
+
+def _enqueue_scratch_eq(parsed: dict, item: dict) -> None:
+    if not os.environ.get("SCRATCH_PROJECT_ID", "").strip():
+        return
+    encoded = _encode_scratch_eq(parsed, item)
+    with _scratch_eq_cond:
+        _scratch_eq_queue.append(encoded)
+        _scratch_eq_cond.notify_all()
+
+
+def _eew_record_item(item: dict, notify_scratch: bool = True) -> None:
+    if not is_eew_enabled():
+        return
     qid = item.get("id")
     with _eew_lock:
         if qid and qid in _eew_seen_ids:
@@ -517,6 +641,8 @@ def _eew_record_item(item: dict) -> None:
             if len(_eew_seen_ids) > 200:
                 _eew_seen_ids.clear()
         _eew_events.appendleft(parsed)
+    if notify_scratch:
+        _enqueue_scratch_eq(parsed, item)
 
 
 def _eew_fetch_history() -> list[dict]:
@@ -528,8 +654,9 @@ def _eew_fetch_history() -> list[dict]:
 def _run_eew_loop() -> None:
     global _eew_running, _eew_mode
     try:
-        for item in reversed(_eew_fetch_history()):
-            _eew_record_item(item)
+        hist = list(reversed(_eew_fetch_history()))
+        for idx, item in enumerate(hist):
+            _eew_record_item(item, notify_scratch=(idx == len(hist) - 1))
     except Exception as exc:
         print(f"[eew] initial history error: {exc}", flush=True)
 
@@ -650,6 +777,28 @@ def _run_scratch_loop() -> None:
     lon_var = os.environ.get("SCRATCH_LON_VAR", "lon").strip().lstrip("☁ ")
     weather_var = os.environ.get("SCRATCH_WEATHER_VAR", "weather").strip().lstrip("☁ ")
     temp_var = os.environ.get("SCRATCH_TEMP_VAR", "temp").strip().lstrip("☁ ")
+    eq_var = os.environ.get("SCRATCH_EQ_VAR", "eq").strip().lstrip("☁ ")
+    cloud_send_lock = threading.Lock()
+    active_cloud_ref: list = [None]
+
+    def _eq_sender_worker() -> None:
+        while True:
+            with _scratch_eq_cond:
+                while not _scratch_eq_queue or active_cloud_ref[0] is None:
+                    _scratch_eq_cond.wait(timeout=5.0)
+                payload = _scratch_eq_queue.popleft()
+                c_obj = active_cloud_ref[0]
+            if c_obj is None:
+                continue
+            try:
+                with cloud_send_lock:
+                    c_obj.set_var(eq_var, payload)
+                print(f"[scratch_eq] set {eq_var}={payload}", flush=True)
+            except Exception as exc:
+                print(f"[scratch_eq] set_var error: {exc}", flush=True)
+            time.sleep(0.25)
+
+    threading.Thread(target=_eq_sender_worker, daemon=True).start()
 
     while True:
         try:
@@ -663,12 +812,17 @@ def _run_scratch_loop() -> None:
                 return
 
             cloud = session.connect_cloud(project_id)
+            active_cloud_ref[0] = cloud
+            with _scratch_eq_cond:
+                _scratch_eq_cond.notify_all()
             events = cloud.events()
             state: dict[str, float | None] = {"lat": None, "lon": None}
             lock = threading.Lock()
 
             @events.event
             def on_set(activity):
+                if not is_weather_enabled():
+                    return
                 var_name = str(getattr(activity, "var", "")).lstrip("☁ ").strip()
                 raw_val = getattr(activity, "value", "")
                 if var_name not in (lat_var, lon_var):
@@ -695,8 +849,9 @@ def _run_scratch_loop() -> None:
                     wmo, temp_c = fetch_open_meteo(lat_v, lon_v)
                     simple_code = map_open_meteo_code(wmo)
                     encoded_temp = encode_two_digit_rule(temp_c, decimals=1)
-                    cloud.set_var(weather_var, simple_code)
-                    cloud.set_var(temp_var, encoded_temp)
+                    with cloud_send_lock:
+                        cloud.set_var(weather_var, simple_code)
+                        cloud.set_var(temp_var, encoded_temp)
                 except Exception as exc:
                     print(f"[scratch_weather] weather/set_var error: {exc}", flush=True)
 
@@ -706,6 +861,7 @@ def _run_scratch_loop() -> None:
             try:
                 events.start(thread=False)
             finally:
+                active_cloud_ref[0] = None
                 try:
                     events.stop()
                 except Exception:
@@ -1297,6 +1453,170 @@ def index():
     )
 
 
+ADMIN_HTML = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>機能管理設定 (天気・地震)</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=3" />
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; background: #0f172a; color: #f1f5f9; padding: 2rem 1rem; }
+    .wrap { max-width: 520px; margin: 0 auto; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 1.5rem; margin-top: 1rem; }
+    h1 { margin: 0 0 0.5rem 0; font-size: 1.35rem; }
+    a { color: #60a5fa; text-decoration: none; font-size: 0.9rem; }
+    label { display: block; font-size: 0.9rem; color: #cbd5e1; margin-top: 0.85rem; }
+    input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; margin-top: 0.35rem; padding: 0.65rem 0.75rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.95rem; }
+    button { margin-top: 1rem; padding: 0.65rem 1.2rem; border: none; border-radius: 8px; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; font-size: 0.95rem; }
+    button.secondary { background: #475569; }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 0.85rem 0; border-bottom: 1px solid #334155; }
+    .row:last-of-type { border-bottom: none; }
+    .msg { margin-top: 0.85rem; font-size: 0.9rem; color: #fbbf24; }
+    .ok { color: #4ade80; }
+    input[type="checkbox"] { width: 1.25rem; height: 1.25rem; accent-color: #3b82f6; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>天気・地震 機能管理</h1>
+    <a href="/">← ダウンローダー</a> / <a href="/eew">地震モニター</a>
+    <div id="login-card" class="card" style="display:none;">
+      <div id="not-configured" class="msg" style="display:none;">環境変数 <code>ADMIN_PASSWORD</code> が未設定のためログインできません。</div>
+      <form id="login-form">
+        <label>ユーザー名<input type="text" id="username" autocomplete="username" value="admin" required /></label>
+        <label>パスワード<input type="password" id="password" autocomplete="current-password" required /></label>
+        <button type="submit">ログイン</button>
+      </form>
+      <div id="login-msg" class="msg"></div>
+    </div>
+    <div id="panel-card" class="card" style="display:none;">
+      <div class="row">
+        <div>
+          <strong>天気連携 (Scratch Open-Meteo)</strong><br />
+          <span style="font-size:0.82rem;color:#94a3b8;">オフにすると lat/lon 更新に応答しません</span>
+        </div>
+        <input type="checkbox" id="toggle-weather" />
+      </div>
+      <div class="row">
+        <div>
+          <strong>地震モニター &amp; Scratch 地震通知 (☁ eq)</strong><br />
+          <span style="font-size:0.82rem;color:#94a3b8;">オフにすると地震受信記録と変数更新を停止します</span>
+        </div>
+        <input type="checkbox" id="toggle-eew" />
+      </div>
+      <button id="save-btn">設定を保存</button>
+      <button id="logout-btn" class="secondary" style="margin-left:0.5rem;">ログアウト</button>
+      <div id="panel-msg" class="msg"></div>
+    </div>
+  </div>
+  <script>
+    async function loadState() {
+      const res = await fetch("/api/admin/features");
+      const data = await res.json();
+      if (!data.authenticated) {
+        document.getElementById("login-card").style.display = "block";
+        document.getElementById("panel-card").style.display = "none";
+        document.getElementById("not-configured").style.display = data.auth_configured ? "none" : "block";
+      } else {
+        document.getElementById("login-card").style.display = "none";
+        document.getElementById("panel-card").style.display = "block";
+        document.getElementById("toggle-weather").checked = !!data.weather_enabled;
+        document.getElementById("toggle-eew").checked = !!data.eew_enabled;
+      }
+    }
+    document.getElementById("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = document.getElementById("login-msg");
+      msg.textContent = "";
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: document.getElementById("username").value,
+          password: document.getElementById("password").value,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) { msg.textContent = data.error || "ログイン失敗"; return; }
+      document.getElementById("password").value = "";
+      loadState();
+    });
+    document.getElementById("save-btn").addEventListener("click", async () => {
+      const msg = document.getElementById("panel-msg");
+      msg.className = "msg";
+      const res = await fetch("/api/admin/features", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          weather_enabled: document.getElementById("toggle-weather").checked,
+          eew_enabled: document.getElementById("toggle-eew").checked,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) { msg.textContent = data.error || "保存失敗"; return; }
+      msg.className = "msg ok";
+      msg.textContent = "保存しました";
+    });
+    document.getElementById("logout-btn").addEventListener("click", async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      loadState();
+    });
+    loadState();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/admin")
+def admin_page():
+    return render_template_string(ADMIN_HTML)
+
+
+@app.post("/api/auth/login")
+def admin_login():
+    if not check_rate_limit(get_client_ip()):
+        return jsonify({"error": "リクエストが多すぎます。少し待ってから再試行してください。"}), 429
+    if not ADMIN_PASSWORD:
+        return jsonify({"error": "環境変数 ADMIN_PASSWORD が設定されていません。"}), 503
+    payload = request.get_json(silent=True) or {}
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "")
+    if not _check_admin_credentials(username, password):
+        return jsonify({"error": "ユーザー名またはパスワードが違います。"}), 401
+    session["admin_auth"] = True
+    return jsonify({"authenticated": True})
+
+
+@app.post("/api/auth/logout")
+def admin_logout():
+    session.clear()
+    return jsonify({"authenticated": False})
+
+
+@app.get("/api/admin/features")
+def get_admin_features():
+    if not _is_admin_authenticated():
+        return jsonify({"authenticated": False, "auth_configured": bool(ADMIN_PASSWORD)})
+    return jsonify({
+        "authenticated": True,
+        "weather_enabled": is_weather_enabled(),
+        "eew_enabled": is_eew_enabled(),
+    })
+
+
+@app.post("/api/admin/features")
+def update_admin_features():
+    if not _is_admin_authenticated():
+        return jsonify({"error": "認証が必要です。"}), 401
+    payload = request.get_json(silent=True) or {}
+    w = payload.get("weather_enabled") if "weather_enabled" in payload else None
+    e = payload.get("eew_enabled") if "eew_enabled" in payload else None
+    updated = set_feature_flags(weather_enabled=w, eew_enabled=e)
+    return jsonify({"authenticated": True, **updated})
+
+
 @app.get("/eew")
 def eew_page():
     return render_template_string(EEW_HTML)
@@ -1306,7 +1626,7 @@ def eew_page():
 def eew_api():
     with _eew_lock:
         items = list(_eew_events)
-    return jsonify({"mode": _eew_mode, "running": _eew_running, "events": items})
+    return jsonify({"enabled": is_eew_enabled(), "mode": _eew_mode, "running": _eew_running, "events": items})
 
 
 @app.get("/api/vpns")
@@ -1411,9 +1731,9 @@ def healthz():
         "wireproxy_logs": list(_wireproxy_logs)[-5:],
         "last_ping_error": _last_ping_error,
         "storage_max_downloads": STORAGE_MAX_DOWNLOADS,
-        "eew": {"running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
+        "eew": {"enabled": is_eew_enabled(), "running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
         "scratch_weather": {
-            "enabled": bool(os.environ.get("SCRATCH_PROJECT_ID", "").strip()),
+            "enabled": bool(os.environ.get("SCRATCH_PROJECT_ID", "").strip()) and is_weather_enabled(),
             "running": _scratch_running,
         },
     })

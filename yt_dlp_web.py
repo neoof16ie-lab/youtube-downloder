@@ -618,7 +618,7 @@ def _encode_scratch_eq(parsed: dict, item: dict) -> str:
 
 
 def _enqueue_scratch_eq(parsed: dict, item: dict) -> None:
-    if not os.environ.get("SCRATCH_PROJECT_ID", "").strip():
+    if not (os.environ.get("SCRATCH_PROJECT_ID", "").strip() or os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip()):
         return
     encoded = _encode_scratch_eq(parsed, item)
     with _scratch_eq_cond:
@@ -788,6 +788,100 @@ def fetch_open_meteo(lat: float, lon: float) -> tuple[int, float]:
     return int(wcode), float(temp)
 
 
+def _enc_s10_4(val) -> str:
+    if val is None:
+        return "0000"
+    v = float(val)
+    sign = "2" if v < 0 else "1"
+    mag = min(999, max(0, int(round(abs(v) * 10))))
+    return f"{sign}{mag:03d}"
+
+
+def _enc_u10_3(val) -> str:
+    if val is None:
+        return "000"
+    return f"{min(999, max(0, int(round(float(val) * 10)))):03d}"
+
+
+def _enc_u10_4(val) -> str:
+    if val is None:
+        return "0000"
+    return f"{min(9999, max(0, int(round(float(val) * 10)))):04d}"
+
+
+def _enc_int(val, width: int) -> str:
+    if val is None:
+        return "0" * width
+    cap = (10 ** width) - 1
+    return f"{min(cap, max(0, int(round(float(val))))):0{width}d}"
+
+
+def _enc_hhmm(iso_str) -> str:
+    if not iso_str or not isinstance(iso_str, str) or "T" not in iso_str:
+        return "9999"
+    part = iso_str.split("T", 1)[1]
+    digits = re.sub(r"\D", "", part)
+    return (digits + "9999")[:4]
+
+
+def encode_weather_now(data: dict) -> str:
+    cur = data.get("current") or {}
+    return "".join([
+        "1",
+        _enc_s10_4(cur.get("temperature_2m")),
+        _enc_int(cur.get("relative_humidity_2m"), 3),
+        _enc_s10_4(cur.get("apparent_temperature")),
+        _enc_int(cur.get("is_day"), 1),
+        _enc_u10_3(cur.get("wind_speed_10m")),
+        _enc_int(cur.get("wind_direction_10m"), 3),
+        _enc_u10_3(cur.get("wind_gusts_10m")),
+        _enc_u10_4(cur.get("precipitation")),
+        _enc_u10_4(cur.get("rain")),
+        _enc_u10_4(cur.get("snowfall")),
+        _enc_int(cur.get("weather_code"), 2),
+        _enc_int(cur.get("cloud_cover"), 3),
+        _enc_int(cur.get("pressure_msl"), 4),
+    ])
+
+
+def encode_weather_daily_chunks(data: dict) -> list[str]:
+    daily = data.get("daily") or {}
+    def _d(key: str, idx: int):
+        arr = daily.get(key)
+        if isinstance(arr, list) and idx < len(arr):
+            return arr[idx]
+        return None
+
+    days: list[str] = []
+    for i in range(15):
+        days.append("".join([
+            _enc_int(_d("weather_code", i), 2),
+            _enc_s10_4(_d("temperature_2m_max", i)),
+            _enc_s10_4(_d("temperature_2m_min", i)),
+            _enc_hhmm(_d("sunrise", i)),
+            _enc_int(_d("daylight_duration", i), 5),
+            _enc_hhmm(_d("sunset", i)),
+            _enc_int(_d("sunshine_duration", i), 5),
+            _enc_hhmm(_d("moonrise", i)),
+            _enc_hhmm(_d("moonset", i)),
+            _enc_int((float(_d("moon_phase", i)) * 100) if _d("moon_phase", i) is not None else None, 3),
+            _enc_u10_3(_d("uv_index_max", i)),
+            _enc_s10_4(_d("apparent_temperature_min", i)),
+            _enc_s10_4(_d("apparent_temperature_max", i)),
+            _enc_u10_3(_d("wind_speed_10m_max", i)),
+            _enc_u10_3(_d("wind_gusts_10m_max", i)),
+            _enc_int(_d("precipitation_probability_max", i), 3),
+            _enc_int(_d("precipitation_hours", i), 2),
+            _enc_u10_4(_d("precipitation_sum", i)),
+            _enc_u10_4(_d("snowfall_sum", i)),
+            _enc_u10_4(_d("rain_sum", i)),
+        ]))
+    chunks = []
+    for start in range(0, 15, 3):
+        chunks.append("1" + "".join(days[start:start + 3]))
+    return chunks
+
+
 def _run_scratch_loop() -> None:
     global _scratch_running, _scratch_error
     import warnings
@@ -798,6 +892,7 @@ def _run_scratch_loop() -> None:
         pass
 
     project_id = os.environ.get("SCRATCH_PROJECT_ID", "").strip()
+    eq_project_id = os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip() or project_id
     username = os.environ.get("SCRATCH_USERNAME", "").strip()
     session_id = os.environ.get("SCRATCH_SESSION_ID", "").strip()
     password = os.environ.get("SCRATCH_PASSWORD", "").strip()
@@ -806,17 +901,19 @@ def _run_scratch_loop() -> None:
     lon_var = os.environ.get("SCRATCH_LON_VAR", "lon").strip().lstrip("☁ ")
     weather_var = os.environ.get("SCRATCH_WEATHER_VAR", "weather").strip().lstrip("☁ ")
     temp_var = os.environ.get("SCRATCH_TEMP_VAR", "temp").strip().lstrip("☁ ")
+    weather_now_var = os.environ.get("SCRATCH_WEATHER_NOW_VAR", "weather_now").strip().lstrip("☁ ")
     eq_var = os.environ.get("SCRATCH_EQ_VAR", "eq").strip().lstrip("☁ ")
     cloud_send_lock = threading.Lock()
     active_cloud_ref: list = [None]
+    active_eq_cloud_ref: list = [None]
 
     def _eq_sender_worker() -> None:
         while True:
             with _scratch_eq_cond:
-                while not _scratch_eq_queue or active_cloud_ref[0] is None:
+                while not _scratch_eq_queue or active_eq_cloud_ref[0] is None:
                     _scratch_eq_cond.wait(timeout=5.0)
                 payload = _scratch_eq_queue.popleft()
-                c_obj = active_cloud_ref[0]
+                c_obj = active_eq_cloud_ref[0]
             if c_obj is None:
                 continue
             try:
@@ -840,8 +937,12 @@ def _run_scratch_loop() -> None:
                 _scratch_running = False
                 return
 
-            cloud = session.connect_cloud(project_id)
+            cloud = session.connect_cloud(project_id or eq_project_id)
             active_cloud_ref[0] = cloud
+            if eq_project_id and eq_project_id != (project_id or eq_project_id):
+                active_eq_cloud_ref[0] = session.connect_cloud(eq_project_id)
+            else:
+                active_eq_cloud_ref[0] = cloud
             with _scratch_eq_cond:
                 _scratch_eq_cond.notify_all()
             events = cloud.events()
@@ -875,12 +976,23 @@ def _run_scratch_loop() -> None:
                     return
 
                 try:
-                    wmo, temp_c = fetch_open_meteo(lat_v, lon_v)
+                    raw_data = fetch_open_meteo_raw(lat_v, lon_v)
+                    cur = raw_data.get("current") or raw_data.get("current_weather") or {}
+                    wmo = int(cur.get("weather_code", cur.get("weathercode", 0)))
+                    temp_c = float(cur.get("temperature_2m", cur.get("temperature", 0.0)))
                     simple_code = map_open_meteo_code(wmo)
                     encoded_temp = encode_two_digit_rule(temp_c, decimals=1)
+                    now_pack = encode_weather_now(raw_data)
+                    daily_packs = encode_weather_daily_chunks(raw_data)
                     with cloud_send_lock:
                         cloud.set_var(weather_var, simple_code)
+                        time.sleep(0.15)
                         cloud.set_var(temp_var, encoded_temp)
+                        time.sleep(0.15)
+                        cloud.set_var(weather_now_var, now_pack)
+                        for idx, d_pack in enumerate(daily_packs, start=1):
+                            time.sleep(0.15)
+                            cloud.set_var(f"daily_{idx}", d_pack)
                 except Exception as exc:
                     print(f"[scratch_weather] weather/set_var error: {exc}", flush=True)
 
@@ -891,6 +1003,7 @@ def _run_scratch_loop() -> None:
                 events.start(thread=False)
             finally:
                 active_cloud_ref[0] = None
+                active_eq_cloud_ref[0] = None
                 try:
                     events.stop()
                 except Exception:
@@ -905,7 +1018,10 @@ def _run_scratch_loop() -> None:
 
 def start_scratch_weather_background() -> None:
     global _scratch_started
-    if _scratch_started or not os.environ.get("SCRATCH_PROJECT_ID", "").strip():
+    if _scratch_started or not (
+        os.environ.get("SCRATCH_PROJECT_ID", "").strip()
+        or os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip()
+    ):
         return
     _scratch_started = True
     threading.Thread(target=_run_scratch_loop, daemon=True).start()

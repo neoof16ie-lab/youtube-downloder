@@ -75,7 +75,14 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 FEATURE_FLAGS_PATH = BASE_DIR / "feature_flags.json"
 _feature_lock = threading.Lock()
-_feature_flags: dict[str, bool] = {"weather_enabled": True, "eew_enabled": True}
+_feature_flags: dict[str, object] = {
+    "weather_enabled": True,
+    "eew_enabled": True,
+    "storage_use_vpn": False,
+    "storage_vpn_mode": "current",
+    "storage_vpn_id": "",
+    "storage_custom_proxy": "",
+}
 
 
 def _load_feature_flags() -> None:
@@ -88,6 +95,18 @@ def _load_feature_flags() -> None:
                 _feature_flags["weather_enabled"] = bool(raw["weather_enabled"])
             if "eew_enabled" in raw:
                 _feature_flags["eew_enabled"] = bool(raw["eew_enabled"])
+            if "storage_use_vpn" in raw:
+                _feature_flags["storage_use_vpn"] = bool(raw["storage_use_vpn"])
+            if "storage_vpn_id" in raw:
+                _feature_flags["storage_vpn_id"] = str(raw["storage_vpn_id"] or "").strip()
+            if "storage_custom_proxy" in raw:
+                _feature_flags["storage_custom_proxy"] = str(raw["storage_custom_proxy"] or "").strip()
+            if "storage_vpn_mode" in raw:
+                m = str(raw["storage_vpn_mode"] or "").strip()
+                if m in ("current", "slot", "custom"):
+                    _feature_flags["storage_vpn_mode"] = m
+            elif _feature_flags["storage_vpn_id"]:
+                _feature_flags["storage_vpn_mode"] = "slot"
     except Exception:
         pass
 
@@ -109,12 +128,37 @@ def is_eew_enabled() -> bool:
         return bool(_feature_flags.get("eew_enabled", True))
 
 
-def set_feature_flags(weather_enabled: bool | None = None, eew_enabled: bool | None = None) -> dict[str, bool]:
+def get_storage_vpn_settings() -> tuple[bool, str, str, str]:
+    with _feature_lock:
+        return (
+            bool(_feature_flags.get("storage_use_vpn", False)),
+            str(_feature_flags.get("storage_vpn_mode", "current") or "current").strip(),
+            str(_feature_flags.get("storage_vpn_id", "") or "").strip(),
+            str(_feature_flags.get("storage_custom_proxy", "") or "").strip(),
+        )
+
+
+def set_feature_flags(
+    weather_enabled: bool | None = None,
+    eew_enabled: bool | None = None,
+    storage_use_vpn: bool | None = None,
+    storage_vpn_mode: str | None = None,
+    storage_vpn_id: str | None = None,
+    storage_custom_proxy: str | None = None,
+) -> dict[str, object]:
     with _feature_lock:
         if weather_enabled is not None:
             _feature_flags["weather_enabled"] = bool(weather_enabled)
         if eew_enabled is not None:
             _feature_flags["eew_enabled"] = bool(eew_enabled)
+        if storage_use_vpn is not None:
+            _feature_flags["storage_use_vpn"] = bool(storage_use_vpn)
+        if storage_vpn_mode is not None and str(storage_vpn_mode).strip() in ("current", "slot", "custom"):
+            _feature_flags["storage_vpn_mode"] = str(storage_vpn_mode).strip()
+        if storage_vpn_id is not None:
+            _feature_flags["storage_vpn_id"] = str(storage_vpn_id).strip()
+        if storage_custom_proxy is not None:
+            _feature_flags["storage_custom_proxy"] = str(storage_custom_proxy).strip()
         _save_feature_flags()
         return dict(_feature_flags)
 
@@ -401,7 +445,7 @@ def init_vpn_profiles() -> None:
     if base_env and not os.environ.get("WIREPROXY_CONF_1", "").strip():
         raw_configs.append(("1", base_env))
 
-    for i in range(1, 11):
+    for i in range(1, 101):
         val = os.environ.get(f"WIREPROXY_CONF_{i}", "").strip()
         if val:
             raw_configs.append((str(i), val))
@@ -1236,6 +1280,8 @@ def is_safe_public_url(url: str) -> tuple[bool, str]:
 
 
 def apply_proxy_if_needed(ydl_opts: dict, url: str, vpn_id: str = "") -> None:
+    if vpn_id == "none":
+        return
     if vpn_id and vpn_id in VPN_PROFILES:
         switch_wireproxy(vpn_id)
     proxy_url = YTDLP_PROXY
@@ -1278,16 +1324,21 @@ def upload_to_storage_to(
     file_path: Path,
     filename: str,
     expiry_days: int = 7,
+    use_vpn: bool = False,
+    proxy_url: str = "",
 ) -> dict:
     file_size = file_path.stat().st_size
     content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
     tag = job_id[:8]
-    print(f"[{tag}] storage.to init: {filename} ({file_size} bytes)", flush=True)
+    effective_proxy = (proxy_url or "").strip() or (YTDLP_PROXY if use_vpn else "")
+    proxies = {"http": effective_proxy, "https": effective_proxy} if (use_vpn and effective_proxy) else None
+    print(f"[{tag}] storage.to init: {filename} ({file_size} bytes, vpn={bool(proxies)})", flush=True)
 
     init_resp = requests.post(
         f"{STORAGE_TO_BASE}/upload/init",
         headers=storage_to_headers(),
         json={"filename": filename[:255], "content_type": content_type, "size": file_size},
+        proxies=proxies,
         timeout=(15, 30),
     )
     init_data = safe_json(init_resp)
@@ -1300,13 +1351,21 @@ def upload_to_storage_to(
 
     uploaded_bytes = 0
     start_time = time.time()
+    last_ui_update = 0.0
+    progress_lock = threading.Lock()
 
     def on_bytes_sent(n: int) -> None:
-        nonlocal uploaded_bytes
-        uploaded_bytes += n
-        elapsed = max(0.1, time.time() - start_time)
-        mb_per_s = (uploaded_bytes / (1024 * 1024)) / elapsed
-        pct = round((uploaded_bytes / max(1, file_size)) * 100, 1)
+        nonlocal uploaded_bytes, last_ui_update
+        now = time.time()
+        with progress_lock:
+            uploaded_bytes += n
+            cur_bytes = uploaded_bytes
+            if (now - last_ui_update) < 0.25 and cur_bytes < file_size:
+                return
+            last_ui_update = now
+        elapsed = max(0.1, now - start_time)
+        mb_per_s = (cur_bytes / (1024 * 1024)) / elapsed
+        pct = round((cur_bytes / max(1, file_size)) * 100, 1)
         with jobs_lock:
             j = JOBS.get(job_id)
             if j:
@@ -1323,6 +1382,7 @@ def upload_to_storage_to(
                 upload_url,
                 data=reader,
                 headers={"Content-Type": content_type},
+                proxies=proxies,
                 timeout=(15, 180),
             )
         if not put_resp.ok:
@@ -1342,6 +1402,7 @@ def upload_to_storage_to(
                 f"{STORAGE_TO_BASE}/upload/parts",
                 headers=storage_to_headers(owner_token),
                 json={"upload_id": upload_id, "part_numbers": missing_parts},
+                proxies=proxies,
                 timeout=(15, 30),
             )
             parts_data = safe_json(parts_resp)
@@ -1350,31 +1411,43 @@ def upload_to_storage_to(
             for item in parts_data.get("part_urls", []):
                 part_urls[int(item["partNumber"])] = item["url"]
 
-        uploaded_parts: list[dict] = []
-        print(f"[{tag}] storage.to multipart: {total_parts} parts ({part_size} bytes/part)", flush=True)
+        workers = max(1, min(6, int(os.environ.get("UPLOAD_CONCURRENCY", "4")), total_parts))
+        print(f"[{tag}] storage.to multipart: {total_parts} parts ({part_size} bytes/part, workers={workers})", flush=True)
         gc.collect()
+        tls_local = threading.local()
+
+        def _upload_one_part(part_num: int) -> dict:
+            sess = getattr(tls_local, "session", None)
+            if sess is None:
+                sess = requests.Session()
+                tls_local.session = sess
+            offset = (part_num - 1) * part_size
+            part_len = min(part_size, max(0, file_size - offset))
+            with file_path.open("rb") as pf:
+                reader = ProgressFileSliceReader(pf, offset, part_len, on_bytes_sent)
+                put_resp = sess.put(
+                    part_urls[part_num],
+                    data=reader,
+                    headers={"Content-Length": str(part_len)},
+                    proxies=proxies,
+                    timeout=(15, 180),
+                )
+            if not put_resp.ok:
+                raise RuntimeError(f"Part {part_num} PUT failed ({put_resp.status_code})")
+            print(f"[{tag}] storage.to part {part_num}/{total_parts} done", flush=True)
+            return {"partNumber": part_num, "etag": put_resp.headers.get("ETag", "")}
+
+        uploaded_parts: list[dict] = []
         try:
-            with file_path.open("rb") as f:
-                for part_num in range(1, total_parts + 1):
-                    offset = (part_num - 1) * part_size
-                    part_len = min(part_size, max(0, file_size - offset))
-                    reader = ProgressFileSliceReader(f, offset, part_len, on_bytes_sent)
-                    put_resp = requests.put(
-                        part_urls[part_num],
-                        data=reader,
-                        headers={"Content-Length": str(part_len)},
-                        timeout=(15, 180),
-                    )
-                    del reader
-                    if not put_resp.ok:
-                        raise RuntimeError(f"Part {part_num} PUT failed ({put_resp.status_code})")
-                    uploaded_parts.append({"partNumber": part_num, "etag": put_resp.headers.get("ETag", "")})
-                    print(f"[{tag}] storage.to part {part_num}/{total_parts} done", flush=True)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                uploaded_parts = list(pool.map(_upload_one_part, range(1, total_parts + 1)))
+            uploaded_parts.sort(key=lambda x: x["partNumber"])
 
             comp_resp = requests.post(
                 f"{STORAGE_TO_BASE}/upload/complete-multipart",
                 headers=storage_to_headers(owner_token),
                 json={"upload_id": upload_id, "parts": uploaded_parts},
+                proxies=proxies,
                 timeout=(15, 60),
             )
             comp_data = safe_json(comp_resp)
@@ -1386,6 +1459,7 @@ def upload_to_storage_to(
                     f"{STORAGE_TO_BASE}/upload/abort",
                     headers=storage_to_headers(owner_token),
                     json={"upload_id": upload_id},
+                    proxies=proxies,
                     timeout=10,
                 )
             except Exception:
@@ -1398,6 +1472,7 @@ def upload_to_storage_to(
         f"{STORAGE_TO_BASE}/upload/confirm",
         headers=storage_to_headers(owner_token),
         json={"filename": filename[:255], "size": file_size, "content_type": content_type, "r2_key": r2_key},
+        proxies=proxies,
         timeout=(15, 30),
     )
     confirm_data = safe_json(confirm_resp)
@@ -1412,6 +1487,7 @@ def upload_to_storage_to(
         f"{STORAGE_TO_BASE}/file/{file_id}/expiry",
         headers=storage_to_headers(confirm_owner_token),
         json={"days": expiry_days},
+        proxies=proxies,
         timeout=(15, 30),
     )
     if expiry_resp.ok:
@@ -1424,6 +1500,7 @@ def upload_to_storage_to(
             f"{STORAGE_TO_BASE}/file/{file_id}/max-downloads",
             headers=storage_to_headers(confirm_owner_token),
             json={"max_downloads": STORAGE_MAX_DOWNLOADS},
+            proxies=proxies,
             timeout=(15, 30),
         )
         print(
@@ -1437,7 +1514,7 @@ def upload_to_storage_to(
 
 
 def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> None:
-    global is_busy
+    global is_busy, _wireproxy_proc
     tag = job_id[:8]
 
     with jobs_lock:
@@ -1447,7 +1524,7 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
     dl_started_at = time.monotonic()
     low_speed_since: float | None = None
     low_speed_cancelled = False
-    min_speed_bytes = 1_000_000  # 1 MB/s
+    min_speed_bytes = int(os.environ.get("MIN_SPEED_BYTES", "500000"))  # 500 KB/s
 
     def progress_hook(d: dict) -> None:
         nonlocal low_speed_since, low_speed_cancelled
@@ -1472,10 +1549,10 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
                     if spd < min_speed_bytes:
                         if low_speed_since is None:
                             low_speed_since = now_m
-                        elif (now_m - low_speed_since) >= 5.0:
+                        elif (now_m - low_speed_since) >= 10.0:
                             j.cancelled = True
                             low_speed_cancelled = True
-                            raise DownloadCancelled("ダウンロード速度が 1 MB/s 未満のまま 5 秒経過したため自動キャンセルしました。")
+                            raise DownloadCancelled("ダウンロード速度が 500 KB/s 未満のまま 10 秒経過したため自動キャンセルしました。")
                     else:
                         low_speed_since = None
             elif st == "finished":
@@ -1489,7 +1566,7 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": int(os.environ.get("CONCURRENT_FRAGMENTS", "12")),
         "outtmpl": outtmpl,
         "max_filesize": MAX_FILESIZE_MB * 1024 * 1024,
         "progress_hooks": [progress_hook],
@@ -1557,12 +1634,117 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
             job.eta = ""
             job.filename = clean_name
 
-        uploaded = upload_to_storage_to(
-            job_id,
-            target_path,
-            clean_name,
-            expiry_days=STORAGE_TO_EXPIRY_DAYS,
-        )
+        use_storage_vpn, storage_vpn_mode, storage_vpn_id, storage_custom = get_storage_vpn_settings()
+        prev_vpn_id = _active_vpn_id
+        switched_for_upload = False
+        custom_proc = None
+        upload_proxy_url = ""
+
+        try:
+            if use_storage_vpn:
+                if storage_vpn_mode == "custom" and storage_custom:
+                    if "[Interface]" in storage_custom:
+                        # カスタム WireGuard 設定を一時起動 (既存 wireproxy は一時停止)
+                        with _vpn_switch_lock:
+                            if _wireproxy_proc is not None:
+                                try:
+                                    _wireproxy_proc.terminate()
+                                    _wireproxy_proc.wait(timeout=3)
+                                except Exception:
+                                    try:
+                                        _wireproxy_proc.kill()
+                                    except Exception:
+                                        pass
+                                _wireproxy_proc = None
+                            bin_path = _ensure_wireproxy_binary()
+                            c_conf = Path("/tmp/wireproxy_storage_custom.conf")
+                            c_conf.write_text(_normalize_wg_conf(storage_custom, 1080), encoding="utf-8")
+                            custom_proc = subprocess.Popen(
+                                [str(bin_path), "-c", str(c_conf)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            time.sleep(1.5)
+                        switched_for_upload = True
+                        upload_proxy_url = "socks5h://127.0.0.1:1080"
+                    else:
+                        upload_proxy_url = storage_custom
+                elif storage_vpn_mode == "slot" and storage_vpn_id in VPN_PROFILES:
+                    if storage_vpn_id != _active_vpn_id or not (_wireproxy_proc and _wireproxy_proc.poll() is None):
+                        select_country_with_failover(storage_vpn_id)
+                        switched_for_upload = True
+                elif VPN_PROFILES and not (_wireproxy_proc and _wireproxy_proc.poll() is None):
+                    target_vpn = _active_vpn_id if _active_vpn_id in VPN_PROFILES else next(iter(VPN_PROFILES))
+                    select_country_with_failover(target_vpn)
+
+            if use_storage_vpn:
+                last_exc: Exception | None = None
+                for attempt in range(1, 4):
+                    try:
+                        uploaded = upload_to_storage_to(
+                            job_id,
+                            target_path,
+                            clean_name,
+                            expiry_days=STORAGE_TO_EXPIRY_DAYS,
+                            use_vpn=True,
+                            proxy_url=upload_proxy_url,
+                        )
+                        last_exc = None
+                        break
+                    except DownloadCancelled:
+                        raise
+                    except requests.exceptions.RequestException as exc:
+                        last_exc = exc
+                        print(f"[{tag}] storage.to upload attempt {attempt}/3 failed: {exc}", flush=True)
+                        if attempt < 3:
+                            time.sleep(1.5)
+                if last_exc is not None:
+                    if switched_for_upload and prev_vpn_id and prev_vpn_id in VPN_PROFILES:
+                        print(f"[{tag}] falling back to previous VPN slot {prev_vpn_id}", flush=True)
+                        if custom_proc is not None:
+                            try:
+                                custom_proc.terminate()
+                                custom_proc.wait(timeout=3)
+                            except Exception:
+                                try:
+                                    custom_proc.kill()
+                                except Exception:
+                                    pass
+                            custom_proc = None
+                        select_country_with_failover(prev_vpn_id)
+                        switched_for_upload = False
+                        uploaded = upload_to_storage_to(
+                            job_id,
+                            target_path,
+                            clean_name,
+                            expiry_days=STORAGE_TO_EXPIRY_DAYS,
+                            use_vpn=True,
+                            proxy_url="",
+                        )
+                    else:
+                        raise last_exc
+            else:
+                uploaded = upload_to_storage_to(
+                    job_id,
+                    target_path,
+                    clean_name,
+                    expiry_days=STORAGE_TO_EXPIRY_DAYS,
+                    use_vpn=False,
+                    proxy_url="",
+                )
+        finally:
+            if custom_proc is not None:
+                try:
+                    custom_proc.terminate()
+                    custom_proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        custom_proc.kill()
+                    except Exception:
+                        pass
+            if switched_for_upload and prev_vpn_id and prev_vpn_id in VPN_PROFILES:
+                if custom_proc is not None or prev_vpn_id != _active_vpn_id:
+                    switch_wireproxy(prev_vpn_id)
 
         with jobs_lock:
             job.status = "done"
@@ -1710,6 +1892,32 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         </div>
         <input type="checkbox" id="toggle-eew" />
       </div>
+      <div class="row">
+        <div>
+          <strong>storage.to アップロードに VPN を使用</strong><br />
+          <span style="font-size:0.82rem;color:#94a3b8;">ブロック対策用。オフ時は最速の直接アップロードになります</span>
+        </div>
+        <input type="checkbox" id="toggle-storage-vpn" />
+      </div>
+      <div class="row" style="display:block;">
+        <label style="margin:0;">アップロード用 VPN モード
+          <select id="select-storage-mode" style="width:100%;margin-top:0.35rem;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;">
+            <option value="current">現在の VPN をそのまま使う</option>
+            <option value="slot">登録済み VPN から指定</option>
+            <option value="custom">自分で指定する (プロキシURL / WireGuard設定)</option>
+          </select>
+        </label>
+        <div id="storage-slot-wrap" style="margin-top:0.75rem;display:none;">
+          <label style="margin:0;">登録済み VPN スロット
+            <select id="select-storage-vpn" style="width:100%;margin-top:0.35rem;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;"></select>
+          </label>
+        </div>
+        <div id="storage-custom-wrap" style="margin-top:0.75rem;display:none;">
+          <label style="margin:0;">カスタムプロキシ URL または WireGuard 設定
+            <textarea id="input-storage-custom" rows="3" placeholder="socks5h://host:port または http://host:port または [Interface] ..." style="width:100%;box-sizing:border-box;margin-top:0.35rem;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-family:monospace;font-size:0.85rem;"></textarea>
+          </label>
+        </div>
+      </div>
       <button id="save-btn">設定を保存</button>
       <button id="logout-btn" class="secondary" style="margin-left:0.5rem;">ログアウト</button>
       <div id="panel-msg" class="msg"></div>
@@ -1728,6 +1936,20 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         document.getElementById("panel-card").style.display = "block";
         document.getElementById("toggle-weather").checked = !!data.weather_enabled;
         document.getElementById("toggle-eew").checked = !!data.eew_enabled;
+        document.getElementById("toggle-storage-vpn").checked = !!data.storage_use_vpn;
+        const modeSel = document.getElementById("select-storage-mode");
+        modeSel.value = data.storage_vpn_mode || "current";
+        const sel = document.getElementById("select-storage-vpn");
+        sel.innerHTML = "";
+        for (const v of (data.vpns || [])) {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = `${v.label} (${v.country}, slot ${v.id})`;
+          sel.appendChild(opt);
+        }
+        if (data.storage_vpn_id) sel.value = data.storage_vpn_id;
+        document.getElementById("input-storage-custom").value = data.storage_custom_proxy || "";
+        updateStorageModeUI();
       }
     }
     document.getElementById("login-form").addEventListener("submit", async (e) => {
@@ -1745,7 +1967,13 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       const data = await res.json();
       if (!res.ok) { msg.textContent = data.error || "ログイン失敗"; return; }
       document.getElementById("password").value = "";
-      loadState();
+      function updateStorageModeUI() {
+      const m = document.getElementById("select-storage-mode").value;
+      document.getElementById("storage-slot-wrap").style.display = m === "slot" ? "block" : "none";
+      document.getElementById("storage-custom-wrap").style.display = m === "custom" ? "block" : "none";
+    }
+    document.getElementById("select-storage-mode").addEventListener("change", updateStorageModeUI);
+    loadState();
     });
     document.getElementById("save-btn").addEventListener("click", async () => {
       const msg = document.getElementById("panel-msg");
@@ -1756,6 +1984,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         body: JSON.stringify({
           weather_enabled: document.getElementById("toggle-weather").checked,
           eew_enabled: document.getElementById("toggle-eew").checked,
+          storage_use_vpn: document.getElementById("toggle-storage-vpn").checked,
+          storage_vpn_mode: document.getElementById("select-storage-mode").value,
+          storage_vpn_id: document.getElementById("select-storage-vpn").value,
+          storage_custom_proxy: document.getElementById("input-storage-custom").value,
         }),
       });
       const data = await res.json();
@@ -1804,10 +2036,20 @@ def admin_logout():
 def get_admin_features():
     if not _is_admin_authenticated():
         return jsonify({"authenticated": False, "auth_configured": bool(ADMIN_PASSWORD)})
+    use_svpn, svpn_mode, svpn_id, svpn_custom = get_storage_vpn_settings()
+    vpn_list = [
+        {"id": pr["id"], "label": pr["label"], "country": pr["country"]}
+        for pr in sorted(VPN_PROFILES.values(), key=lambda x: int(x["id"]))
+    ]
     return jsonify({
         "authenticated": True,
         "weather_enabled": is_weather_enabled(),
         "eew_enabled": is_eew_enabled(),
+        "storage_use_vpn": use_svpn,
+        "storage_vpn_mode": svpn_mode,
+        "storage_vpn_id": svpn_id,
+        "storage_custom_proxy": svpn_custom,
+        "vpns": vpn_list,
     })
 
 
@@ -1818,7 +2060,11 @@ def update_admin_features():
     payload = request.get_json(silent=True) or {}
     w = payload.get("weather_enabled") if "weather_enabled" in payload else None
     e = payload.get("eew_enabled") if "eew_enabled" in payload else None
-    updated = set_feature_flags(weather_enabled=w, eew_enabled=e)
+    sv = payload.get("storage_use_vpn") if "storage_use_vpn" in payload else None
+    sm = payload.get("storage_vpn_mode") if "storage_vpn_mode" in payload else None
+    sid = payload.get("storage_vpn_id") if "storage_vpn_id" in payload else None
+    sc = payload.get("storage_custom_proxy") if "storage_custom_proxy" in payload else None
+    updated = set_feature_flags(weather_enabled=w, eew_enabled=e, storage_use_vpn=sv, storage_vpn_mode=sm, storage_vpn_id=sid, storage_custom_proxy=sc)
     return jsonify({"authenticated": True, **updated})
 
 
@@ -1836,8 +2082,19 @@ def eew_api():
 
 @app.get("/api/vpns")
 def list_vpns():
+    none_entry = {
+        "id": "none",
+        "label": "🚫 なし (直接接続)",
+        "country": "NONE",
+        "country_name": "🚫 なし (直接接続)",
+        "active": False,
+        "ping_ms": None,
+        "level": 5,
+        "status_text": "直接接続 (VPNなし)",
+        "color": "#94a3b8",
+    }
     if not VPN_PROFILES:
-        return jsonify({"vpns": [], "active": ""})
+        return jsonify({"vpns": [none_entry], "active": "none"})
 
     active_ping = _measure_active_ping() if (_wireproxy_proc and _wireproxy_proc.poll() is None) else None
     if _active_vpn_id:
@@ -1873,6 +2130,7 @@ def list_vpns():
             "status_text": status_text,
             "color": color,
         })
+    results.append(none_entry)
     return jsonify({"vpns": results, "active": _active_vpn_id})
 
 
@@ -1908,6 +2166,14 @@ def select_vpn():
 
     payload = request.get_json(silent=True) or {}
     vpn_id = str(payload.get("vpn") or "").strip()
+    if vpn_id == "none":
+        return jsonify({
+            "active": "none",
+            "ping_ms": None,
+            "level": 5,
+            "status_text": "直接接続 (VPNなし)",
+            "color": "#94a3b8",
+        })
     if vpn_id not in VPN_PROFILES:
         return jsonify({"error": "指定された VPN サーバーが見つかりません。"}), 404
 
@@ -2002,7 +2268,7 @@ def start_download():
 
     with process_lock:
         if is_busy:
-            return jsonify({"error": "現在ほかのユーザーが処理中です。完了とメモリ解放までお待ちください。"}), 503
+            return jsonify({"error": "現在ほかのユーザーが処理中です。完了までお待ちください。"}), 503
         is_busy = True
 
     job_id = uuid.uuid4().hex

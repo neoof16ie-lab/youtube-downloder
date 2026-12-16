@@ -1967,13 +1967,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       const data = await res.json();
       if (!res.ok) { msg.textContent = data.error || "ログイン失敗"; return; }
       document.getElementById("password").value = "";
-      function updateStorageModeUI() {
-      const m = document.getElementById("select-storage-mode").value;
-      document.getElementById("storage-slot-wrap").style.display = m === "slot" ? "block" : "none";
-      document.getElementById("storage-custom-wrap").style.display = m === "custom" ? "block" : "none";
-    }
-    document.getElementById("select-storage-mode").addEventListener("change", updateStorageModeUI);
-    loadState();
+      loadState();
     });
     document.getElementById("save-btn").addEventListener("click", async () => {
       const msg = document.getElementById("panel-msg");
@@ -1999,6 +1993,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       await fetch("/api/auth/logout", { method: "POST" });
       loadState();
     });
+    function updateStorageModeUI() {
+      const m = document.getElementById("select-storage-mode").value;
+      document.getElementById("storage-slot-wrap").style.display = m === "slot" ? "block" : "none";
+      document.getElementById("storage-custom-wrap").style.display = m === "custom" ? "block" : "none";
+    }
+    document.getElementById("select-storage-mode").addEventListener("change", updateStorageModeUI);
     loadState();
   </script>
 </body>
@@ -2268,7 +2268,7 @@ def start_download():
 
     with process_lock:
         if is_busy:
-            return jsonify({"error": "現在ほかのユーザーが処理中です。完了までお待ちください。"}), 503
+            return jsonify({"error": "現在ほかのユーザーが処理中です。完了とメモリ解放までお待ちください。"}), 503
         is_busy = True
 
     job_id = uuid.uuid4().hex

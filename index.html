@@ -292,10 +292,10 @@
 
     function renderVpnBadge(info) {
       if (!info) return;
-      if (info.status_text === "待機中") {
-        vpnBadge.textContent = "● 待機中";
-        vpnBadge.style.color = info.color;
-        vpnBadge.style.borderColor = info.color;
+      if (info.status_text === "待機中" || info.status_text === "直接接続 (VPNなし)" || info.id === "none" || info.active === "none") {
+        vpnBadge.textContent = `● ${info.status_text || "直接接続 (VPNなし)"}`;
+        vpnBadge.style.color = info.color || "#94a3b8";
+        vpnBadge.style.borderColor = info.color || "#94a3b8";
         return;
       }
       const pingText = info.ping_ms !== null ? `${info.ping_ms}ms` : "応答なし";
@@ -304,7 +304,10 @@
       vpnBadge.style.borderColor = info.color;
     }
 
+    let selectedVpnOverride = "";
+
     async function switchAndMeasureVpn(vpnId) {
+      selectedVpnOverride = vpnId === "none" ? "none" : "";
       vpnSelect.disabled = true;
       vpnRefreshBtn.disabled = true;
       vpnBadge.textContent = "● 接続・計測中...";
@@ -351,7 +354,9 @@
           vpnSelect.innerHTML = vpnListData
             .map(v => `<option value="${v.id}">${v.label}</option>`)
             .join("");
-          if (data.active && vpnListData.some(v => v.id === data.active)) {
+          if (selectedVpnOverride === "none" && vpnListData.some(v => v.id === "none")) {
+            vpnSelect.value = "none";
+          } else if (data.active && vpnListData.some(v => v.id === data.active)) {
             vpnSelect.value = data.active;
           }
           renderVpnBadge(vpnListData.find(v => v.id === vpnSelect.value));

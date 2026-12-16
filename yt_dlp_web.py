@@ -31,6 +31,36 @@ import requests
 import yt_dlp
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_env_files() -> None:
+    """`.env` や `.altare/env` があれば未設定の環境変数へ自動読み込みする"""
+    for env_path in (BASE_DIR / ".env", BASE_DIR / ".altare" / "env"):
+        if not env_path.is_file():
+            continue
+        try:
+            text = env_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if not key or key.startswith("ALTARE"):
+                continue
+            if len(val) >= 2 and ((val[0] == "'" and val[-1] == "'") or (val[0] == '"' and val[-1] == '"')):
+                val = val[1:-1]
+            os.environ.setdefault(key, val)
+
+
+_load_env_files()
 app = Flask(__name__, template_folder=str(BASE_DIR))
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
@@ -214,20 +244,19 @@ def _extract_country_code(label: str, slot_id: str) -> str:
 
 def _normalize_wg_conf(raw: str, socks_port: int = 1080) -> str:
     val = raw.replace("\\n", "\n").strip()
-    if "\n" in val:
-        lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    else:
-        idx = val.find("[Interface]")
-        if idx != -1:
-            val = val[idx:]
-        for token in (
-            "[Interface]", "[Peer]", "[Socks5]",
-            "PrivateKey", "Address", "DNS", "MTU",
-            "PublicKey", "AllowedIPs", "Endpoint",
-            "PersistentKeepalive", "PresharedKey", "BindAddress",
-        ):
-            val = re.sub(rf"\s+(?={re.escape(token)}(?:\s*=|\s|$))", "\n", val)
-        lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    idx = val.find("[Interface]")
+    if idx != -1:
+        val = val[idx:]
+    for sec in ("[Interface]", "[Peer]", "[Socks5]"):
+        val = re.sub(rf"\s*{re.escape(sec)}\s*", f"\n{sec}\n", val)
+    for token in (
+        "PrivateKey", "Address", "DNS", "MTU",
+        "PublicKey", "AllowedIPs", "Endpoint",
+        "PersistentKeepalive", "PresharedKey", "BindAddress",
+    ):
+        prefix = r"(?<!Bind)" if token == "Address" else ""
+        val = re.sub(rf"\s*{prefix}(?={re.escape(token)}\s*=)", "\n", val)
+    lines = [ln.strip() for ln in val.splitlines() if ln.strip() and not ln.strip().startswith("#")]
 
     cleaned: list[str] = []
     skip_socks = False
@@ -1133,6 +1162,28 @@ class ProgressBytesReader:
         return chunk
 
 
+class ProgressFileSliceReader:
+    def __init__(self, file_obj, offset: int, length: int, callback: Callable[[int], None]):
+        self._f = file_obj
+        self._f.seek(offset)
+        self._remaining = length
+        self._length = length
+        self._callback = callback
+
+    def __len__(self) -> int:
+        return self._length
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        to_read = self._remaining if (size is None or size < 0) else min(size, self._remaining)
+        chunk = self._f.read(to_read)
+        if chunk:
+            self._remaining -= len(chunk)
+            self._callback(len(chunk))
+        return chunk
+
+
 def get_client_ip() -> str:
     forwarded = request.headers.get("X-Forwarded-For", "")
     if forwarded:
@@ -1300,16 +1351,25 @@ def upload_to_storage_to(
                 part_urls[int(item["partNumber"])] = item["url"]
 
         uploaded_parts: list[dict] = []
+        print(f"[{tag}] storage.to multipart: {total_parts} parts ({part_size} bytes/part)", flush=True)
+        gc.collect()
         try:
             with file_path.open("rb") as f:
                 for part_num in range(1, total_parts + 1):
-                    chunk = f.read(part_size)
-                    reader = ProgressBytesReader(chunk, on_bytes_sent)
-                    put_resp = requests.put(part_urls[part_num], data=reader, timeout=(15, 180))
-                    del chunk, reader
+                    offset = (part_num - 1) * part_size
+                    part_len = min(part_size, max(0, file_size - offset))
+                    reader = ProgressFileSliceReader(f, offset, part_len, on_bytes_sent)
+                    put_resp = requests.put(
+                        part_urls[part_num],
+                        data=reader,
+                        headers={"Content-Length": str(part_len)},
+                        timeout=(15, 180),
+                    )
+                    del reader
                     if not put_resp.ok:
                         raise RuntimeError(f"Part {part_num} PUT failed ({put_resp.status_code})")
                     uploaded_parts.append({"partNumber": part_num, "etag": put_resp.headers.get("ETag", "")})
+                    print(f"[{tag}] storage.to part {part_num}/{total_parts} done", flush=True)
 
             comp_resp = requests.post(
                 f"{STORAGE_TO_BASE}/upload/complete-multipart",

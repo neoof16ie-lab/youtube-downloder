@@ -1413,7 +1413,7 @@ def upload_to_storage_to(
             for item in parts_data.get("part_urls", []):
                 part_urls[int(item["partNumber"])] = item["url"]
 
-        workers = max(1, min(6, int(os.environ.get("UPLOAD_CONCURRENCY", "4")), total_parts))
+        workers = max(1, min(16, int(os.environ.get("UPLOAD_CONCURRENCY", "8")), total_parts))
         print(f"[{tag}] storage.to multipart: {total_parts} parts ({part_size} bytes/part, workers={workers})", flush=True)
         gc.collect()
         tls_local = threading.local()

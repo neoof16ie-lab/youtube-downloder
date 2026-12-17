@@ -220,6 +220,8 @@ COUNTRY_NAMES = {
     "SG": "🇸🇬 シンガポール (SG)",
     "CH": "🇨🇭 スイス (CH)",
     "NO": "🇳🇴 ノルウェー (NO)",
+    "MX": "🇲🇽 メキシコ (MX)",
+    "CA": "🇨🇦 カナダ (CA)",
 }
 
 VPN_PROFILES: dict[str, dict] = {}

@@ -103,7 +103,7 @@ def _load_feature_flags() -> None:
                 _feature_flags["storage_custom_proxy"] = str(raw["storage_custom_proxy"] or "").strip()
             if "storage_vpn_mode" in raw:
                 m = str(raw["storage_vpn_mode"] or "").strip()
-                if m in ("current", "slot", "custom"):
+                if m in ("current", "auto", "slot", "custom"):
                     _feature_flags["storage_vpn_mode"] = m
             elif _feature_flags["storage_vpn_id"]:
                 _feature_flags["storage_vpn_mode"] = "slot"
@@ -153,7 +153,7 @@ def set_feature_flags(
             _feature_flags["eew_enabled"] = bool(eew_enabled)
         if storage_use_vpn is not None:
             _feature_flags["storage_use_vpn"] = bool(storage_use_vpn)
-        if storage_vpn_mode is not None and str(storage_vpn_mode).strip() in ("current", "slot", "custom"):
+        if storage_vpn_mode is not None and str(storage_vpn_mode).strip() in ("current", "auto", "slot", "custom"):
             _feature_flags["storage_vpn_mode"] = str(storage_vpn_mode).strip()
         if storage_vpn_id is not None:
             _feature_flags["storage_vpn_id"] = str(storage_vpn_id).strip()
@@ -1669,6 +1669,10 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
                         upload_proxy_url = "socks5h://127.0.0.1:1080"
                     else:
                         upload_proxy_url = storage_custom
+                elif storage_vpn_mode == "auto" and VPN_PROFILES:
+                    chosen_id, _ = select_best_upload_vpn(prev_vpn_id)
+                    if chosen_id != prev_vpn_id:
+                        switched_for_upload = True
                 elif storage_vpn_mode == "slot" and storage_vpn_id in VPN_PROFILES:
                     if storage_vpn_id != _active_vpn_id or not (_wireproxy_proc and _wireproxy_proc.poll() is None):
                         select_country_with_failover(storage_vpn_id)
@@ -1903,6 +1907,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         <label style="margin:0;">アップロード用 VPN モード
           <select id="select-storage-mode" style="width:100%;margin-top:0.35rem;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;">
             <option value="current">現在の VPN をそのまま使う</option>
+            <option value="auto">自動選択 (速い/繋がる VPN を自動で選ぶ)</option>
             <option value="slot">登録済み VPN から指定</option>
             <option value="custom">自分で指定する (プロキシURL / WireGuard設定)</option>
           </select>
@@ -2132,6 +2137,45 @@ def list_vpns():
         })
     results.append(none_entry)
     return jsonify({"vpns": results, "active": _active_vpn_id})
+
+
+def select_best_upload_vpn(prefer_id: str = "") -> tuple[str, int | None]:
+    """全 VPN スロットから応答の速い・繋がるサーバーを自動で選択する"""
+    if not VPN_PROFILES:
+        return _active_vpn_id, None
+
+    # 1) 現在アクティブで生存中ならまずそれを軽く確認
+    if prefer_id and prefer_id in VPN_PROFILES and _active_vpn_id == prefer_id and _wireproxy_proc and _wireproxy_proc.poll() is None:
+        ping_ms = _measure_active_ping(attempts=1, timeout=4.0)
+        _record_vpn_status(prefer_id, ping_ms)
+        if ping_ms is not None:
+            return prefer_id, ping_ms
+
+    # 2) キャッシュされた ping が速い順 → 未計測 → 直近失敗 の順に試行
+    def _sort_key(prof: dict) -> tuple[int, int, int]:
+        st = _vpn_last_status.get(prof["id"])
+        if st and st.get("ping_ms") is not None:
+            return (0, int(st["ping_ms"]), int(prof["id"]))
+        if not st:
+            return (1, 99999, int(prof["id"]))
+        return (2, 99999, int(prof["id"]))
+
+    candidates = [
+        p["id"]
+        for p in sorted(VPN_PROFILES.values(), key=_sort_key)
+        if p["id"] != prefer_id or not (_active_vpn_id == prefer_id and _wireproxy_proc and _wireproxy_proc.poll() is None)
+    ]
+    last_id = _active_vpn_id
+    for cand_id in candidates:
+        last_id = cand_id
+        _wireproxy_logs.clear()
+        switch_wireproxy(cand_id)
+        ping_ms = _measure_active_ping(attempts=1, timeout=4.0)
+        _record_vpn_status(cand_id, ping_ms)
+        if ping_ms is not None:
+            print(f"[vpn] auto upload VPN selected: {VPN_PROFILES[cand_id]['label']} (slot {cand_id}, {ping_ms}ms)", flush=True)
+            return cand_id, ping_ms
+    return last_id, None
 
 
 def select_country_with_failover(vpn_id: str) -> tuple[str, int | None]:

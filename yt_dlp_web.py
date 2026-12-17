@@ -2172,7 +2172,7 @@ def select_best_upload_vpn(prefer_id: str = "") -> tuple[str, int | None]:
         last_id = cand_id
         _wireproxy_logs.clear()
         switch_wireproxy(cand_id)
-        ping_ms = _measure_active_ping(attempts=1, timeout=4.0)
+        ping_ms = _measure_active_ping(attempts=3, timeout=6.0)  # 初回 + 2回再試行
         _record_vpn_status(cand_id, ping_ms)
         if ping_ms is not None:
             print(f"[vpn] auto upload VPN selected: {VPN_PROFILES[cand_id]['label']} (slot {cand_id}, {ping_ms}ms)", flush=True)

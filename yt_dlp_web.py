@@ -693,7 +693,12 @@ def _encode_scratch_eq(parsed: dict, item: dict) -> str:
 
 
 def _enqueue_scratch_eq(parsed: dict, item: dict) -> None:
-    if not (os.environ.get("SCRATCH_PROJECT_ID", "").strip() or os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip()):
+    if not (
+        os.environ.get("TURBOWARP_PROJECT_ID", "").strip()
+        or os.environ.get("TURBOWARP_EQ_PROJECT_ID", "").strip()
+        or os.environ.get("SCRATCH_PROJECT_ID", "").strip()
+        or os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip()
+    ):
         return
     encoded = _encode_scratch_eq(parsed, item)
     with _scratch_eq_cond:
@@ -957,20 +962,31 @@ def encode_weather_daily_chunks(data: dict) -> list[str]:
     return chunks
 
 
-def _run_scratch_loop() -> None:
-    global _scratch_running, _scratch_error
-    import warnings
-    import scratchattach as sa
-    try:
-        warnings.filterwarnings("ignore", category=sa.LoginDataWarning)
-    except Exception:
-        pass
+TURBOWARP_CLOUD_WS = "wss://clouddata.turbowarp.org"
 
-    project_id = os.environ.get("SCRATCH_PROJECT_ID", "").strip()
-    eq_project_id = os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip() or project_id
-    username = os.environ.get("SCRATCH_USERNAME", "").strip()
-    session_id = os.environ.get("SCRATCH_SESSION_ID", "").strip()
-    password = os.environ.get("SCRATCH_PASSWORD", "").strip()
+
+def _run_scratch_loop() -> None:
+    """TurboWarp Cloud (wss://clouddata.turbowarp.org) に認証なしで接続し、天気・地震変数を同期する"""
+    global _scratch_running, _scratch_error
+    import websocket
+
+    cloud_ws_url = os.environ.get("TURBOWARP_CLOUD_WS", TURBOWARP_CLOUD_WS).strip() or TURBOWARP_CLOUD_WS
+    project_id = (
+        os.environ.get("TURBOWARP_PROJECT_ID", "").strip()
+        or os.environ.get("SCRATCH_PROJECT_ID", "").strip()
+    )
+    eq_project_id = (
+        os.environ.get("TURBOWARP_EQ_PROJECT_ID", "").strip()
+        or os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip()
+        or project_id
+    )
+    tw_username = (
+        os.environ.get("TURBOWARP_USERNAME", "").strip()
+        or os.environ.get("SCRATCH_USERNAME", "").strip()
+        or "tw_backend"
+    )
+    # TurboWarp ユーザー名は英数字と _ - のみ・長さ制限に収める
+    tw_username = re.sub(r"[^A-Za-z0-9_-]", "", tw_username)[:20] or "tw_backend"
 
     lat_var = os.environ.get("SCRATCH_LAT_VAR", "lat").strip().lstrip("☁ ")
     lon_var = os.environ.get("SCRATCH_LON_VAR", "lon").strip().lstrip("☁ ")
@@ -978,123 +994,158 @@ def _run_scratch_loop() -> None:
     temp_var = os.environ.get("SCRATCH_TEMP_VAR", "temp").strip().lstrip("☁ ")
     weather_now_var = os.environ.get("SCRATCH_WEATHER_NOW_VAR", "weather_now").strip().lstrip("☁ ")
     eq_var = os.environ.get("SCRATCH_EQ_VAR", "eq").strip().lstrip("☁ ")
-    cloud_send_lock = threading.Lock()
-    active_cloud_ref: list = [None]
-    active_eq_cloud_ref: list = [None]
+
+    send_lock = threading.Lock()
+    active_ws_ref: list = [None]
+    active_eq_ws_ref: list = [None]
+
+    def _tw_send_set(ws_obj, pid: str, var_name: str, value) -> None:
+        if ws_obj is None or not pid:
+            return
+        name = var_name if var_name.startswith("☁ ") else f"☁ {var_name}"
+        payload = json.dumps({
+            "method": "set",
+            "user": tw_username,
+            "project_id": str(pid),
+            "name": name,
+            "value": str(value),
+        })
+        with send_lock:
+            ws_obj.send(payload)
 
     def _eq_sender_worker() -> None:
         while True:
             with _scratch_eq_cond:
-                while not _scratch_eq_queue or active_eq_cloud_ref[0] is None:
+                while not _scratch_eq_queue or active_eq_ws_ref[0] is None:
                     _scratch_eq_cond.wait(timeout=5.0)
                 payload = _scratch_eq_queue.popleft()
-                c_obj = active_eq_cloud_ref[0]
-            if c_obj is None:
+                ws_obj = active_eq_ws_ref[0]
+            if ws_obj is None:
                 continue
             try:
-                with cloud_send_lock:
-                    c_obj.set_var(eq_var, payload)
-                print(f"[scratch_eq] set {eq_var}={payload}", flush=True)
+                _tw_send_set(ws_obj, eq_project_id, eq_var, payload)
+                print(f"[turbowarp_eq] set {eq_var}={payload}", flush=True)
             except Exception as exc:
-                print(f"[scratch_eq] set_var error: {exc}", flush=True)
+                print(f"[turbowarp_eq] send error: {exc}", flush=True)
             time.sleep(0.25)
 
     threading.Thread(target=_eq_sender_worker, daemon=True).start()
 
-    while True:
-        try:
-            if session_id:
-                session = sa.login_by_id(session_id, username=username)
-            elif username and password:
-                session = sa.login(username, password)
-            else:
-                _scratch_error = "SCRATCH_SESSION_ID または SCRATCH_USERNAME/SCRATCH_PASSWORD が未設定です"
-                _scratch_running = False
-                return
+    def _open_tw_ws(pid: str):
+        ws = websocket.create_connection(cloud_ws_url, timeout=15)
+        ws.send(json.dumps({
+            "method": "handshake",
+            "user": tw_username,
+            "project_id": str(pid),
+        }))
+        return ws
 
-            cloud = session.connect_cloud(project_id or eq_project_id)
-            active_cloud_ref[0] = cloud
-            if eq_project_id and eq_project_id != (project_id or eq_project_id):
-                active_eq_cloud_ref[0] = session.connect_cloud(eq_project_id)
+    state: dict[str, float | None] = {"lat": None, "lon": None}
+    state_lock = threading.Lock()
+
+    while True:
+        ws = None
+        eq_ws = None
+        try:
+            main_pid = project_id or eq_project_id
+            ws = _open_tw_ws(main_pid)
+            active_ws_ref[0] = ws
+
+            if eq_project_id and eq_project_id != main_pid:
+                eq_ws = _open_tw_ws(eq_project_id)
+                active_eq_ws_ref[0] = eq_ws
             else:
-                active_eq_cloud_ref[0] = cloud
+                active_eq_ws_ref[0] = ws
+
             with _scratch_eq_cond:
                 _scratch_eq_cond.notify_all()
-            events = cloud.events()
-            state: dict[str, float | None] = {"lat": None, "lon": None}
-            lock = threading.Lock()
-
-            @events.event
-            def on_set(activity):
-                if not is_weather_enabled():
-                    return
-                var_name = str(getattr(activity, "var", "")).lstrip("☁ ").strip()
-                raw_val = getattr(activity, "value", "")
-                if var_name not in (lat_var, lon_var):
-                    return
-                try:
-                    coord = decode_two_digit_rule(raw_val)
-                except Exception as exc:
-                    print(f"[scratch_weather] decode error ({var_name}={raw_val}): {exc}", flush=True)
-                    return
-
-                with lock:
-                    if var_name == lat_var:
-                        state["lat"] = coord
-                    else:
-                        state["lon"] = coord
-                    lat_v, lon_v = state["lat"], state["lon"]
-
-                if lat_v is None or lon_v is None:
-                    return
-                if not (-90 <= lat_v <= 90 and -180 <= lon_v <= 180):
-                    return
-
-                try:
-                    raw_data = fetch_open_meteo_raw(lat_v, lon_v)
-                    cur = raw_data.get("current") or raw_data.get("current_weather") or {}
-                    wmo = int(cur.get("weather_code", cur.get("weathercode", 0)))
-                    temp_c = float(cur.get("temperature_2m", cur.get("temperature", 0.0)))
-                    simple_code = map_open_meteo_code(wmo)
-                    encoded_temp = encode_two_digit_rule(temp_c, decimals=1)
-                    now_pack = encode_weather_now(raw_data)
-                    daily_packs = encode_weather_daily_chunks(raw_data)
-                    with cloud_send_lock:
-                        cloud.set_var(weather_var, simple_code)
-                        time.sleep(0.15)
-                        cloud.set_var(temp_var, encoded_temp)
-                        time.sleep(0.15)
-                        cloud.set_var(weather_now_var, now_pack)
-                        for idx, d_pack in enumerate(daily_packs, start=1):
-                            time.sleep(0.15)
-                            cloud.set_var(f"daily_{idx}", d_pack)
-                except Exception as exc:
-                    print(f"[scratch_weather] weather/set_var error: {exc}", flush=True)
 
             _scratch_running = True
             _scratch_error = ""
-            print(f"[scratch_weather] listening on project {project_id}", flush=True)
-            try:
-                events.start(thread=False)
-            finally:
-                active_cloud_ref[0] = None
-                active_eq_cloud_ref[0] = None
+            print(f"[turbowarp] connected to {cloud_ws_url} (project={main_pid}, eq_project={eq_project_id})", flush=True)
+
+            ws.settimeout(30.0)
+            while True:
                 try:
-                    events.stop()
-                except Exception:
-                    pass
-            time.sleep(10)
+                    raw_msg = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not raw_msg:
+                    break
+                for line in str(raw_msg).splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if msg.get("method") != "set":
+                        continue
+                    if not is_weather_enabled():
+                        continue
+                    var_name = str(msg.get("name", "")).lstrip("☁ ").strip()
+                    raw_val = msg.get("value", "")
+                    if var_name not in (lat_var, lon_var):
+                        continue
+                    try:
+                        coord = decode_two_digit_rule(raw_val)
+                    except Exception as exc:
+                        print(f"[turbowarp_weather] decode error ({var_name}={raw_val}): {exc}", flush=True)
+                        continue
+
+                    with state_lock:
+                        if var_name == lat_var:
+                            state["lat"] = coord
+                        else:
+                            state["lon"] = coord
+                        lat_v, lon_v = state["lat"], state["lon"]
+
+                    if lat_v is None or lon_v is None:
+                        continue
+                    if not (-90 <= lat_v <= 90 and -180 <= lon_v <= 180):
+                        continue
+
+                    try:
+                        raw_data = fetch_open_meteo_raw(lat_v, lon_v)
+                        cur = raw_data.get("current") or raw_data.get("current_weather") or {}
+                        wmo = int(cur.get("weather_code", cur.get("weathercode", 0)))
+                        temp_c = float(cur.get("temperature_2m", cur.get("temperature", 0.0)))
+                        simple_code = map_open_meteo_code(wmo)
+                        encoded_temp = encode_two_digit_rule(temp_c, decimals=1)
+                        now_pack = encode_weather_now(raw_data)
+                        daily_packs = encode_weather_daily_chunks(raw_data)
+                        _tw_send_set(ws, main_pid, weather_var, simple_code)
+                        time.sleep(0.15)
+                        _tw_send_set(ws, main_pid, temp_var, encoded_temp)
+                        time.sleep(0.15)
+                        _tw_send_set(ws, main_pid, weather_now_var, now_pack)
+                        for idx, d_pack in enumerate(daily_packs, start=1):
+                            time.sleep(0.15)
+                            _tw_send_set(ws, main_pid, f"daily_{idx}", d_pack)
+                    except Exception as exc:
+                        print(f"[turbowarp_weather] weather/send error: {exc}", flush=True)
         except Exception as exc:
             _scratch_running = False
             _scratch_error = str(exc)
-            print(f"[scratch_weather] error: {exc} (retrying in 15s)", flush=True)
-            time.sleep(15)
-
+            print(f"[turbowarp] error: {exc} (retrying in 10s)", flush=True)
+        finally:
+            active_ws_ref[0] = None
+            active_eq_ws_ref[0] = None
+            for w in (ws, eq_ws):
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+        time.sleep(10)
 
 def start_scratch_weather_background() -> None:
     global _scratch_started
     if _scratch_started or not (
-        os.environ.get("SCRATCH_PROJECT_ID", "").strip()
+        os.environ.get("TURBOWARP_PROJECT_ID", "").strip()
+        or os.environ.get("TURBOWARP_EQ_PROJECT_ID", "").strip()
+        or os.environ.get("SCRATCH_PROJECT_ID", "").strip()
         or os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip()
     ):
         return
@@ -2172,7 +2223,7 @@ def select_best_upload_vpn(prefer_id: str = "") -> tuple[str, int | None]:
         last_id = cand_id
         _wireproxy_logs.clear()
         switch_wireproxy(cand_id)
-        ping_ms = _measure_active_ping(attempts=3, timeout=6.0)  # 初回 + 2回再試行
+        ping_ms = _measure_active_ping(attempts=3, timeout=4.0)  # 初回 + 2回再試行
         _record_vpn_status(cand_id, ping_ms)
         if ping_ms is not None:
             print(f"[vpn] auto upload VPN selected: {VPN_PROFILES[cand_id]['label']} (slot {cand_id}, {ping_ms}ms)", flush=True)
@@ -2250,7 +2301,7 @@ def healthz():
         "storage_max_downloads": STORAGE_MAX_DOWNLOADS,
         "eew": {"enabled": is_eew_enabled(), "running": _eew_running, "mode": _eew_mode, "count": len(_eew_events)},
         "scratch_weather": {
-            "enabled": bool(os.environ.get("SCRATCH_PROJECT_ID", "").strip()) and is_weather_enabled(),
+            "enabled": bool(os.environ.get("TURBOWARP_PROJECT_ID", "").strip() or os.environ.get("SCRATCH_PROJECT_ID", "").strip()) and is_weather_enabled(),
             "running": _scratch_running,
         },
     })

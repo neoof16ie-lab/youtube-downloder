@@ -962,7 +962,382 @@ def encode_weather_daily_chunks(data: dict) -> list[str]:
     return chunks
 
 
+def encode_weather_daily_all(data: dict) -> str:
+    """15日分の日別予報を1変数に統合する(1 + 15×73 = 1,096桁)。"""
+    chunks = encode_weather_daily_chunks(data)
+    return "1" + "".join(c[1:] for c in chunks)
+
+
+
+
+def _enc_yyyymmddhhmm(iso_str) -> str:
+    if not iso_str or not isinstance(iso_str, str):
+        return "0" * 12
+    digits = re.sub(r"\D", "", iso_str)
+    return (digits + "0" * 12)[:12]
+
+
+def _enc_signed_int(val, width: int) -> str:
+    """符号1桁(1=正/0, 2=負) + 絶対値(width桁)"""
+    if val is None:
+        return "0" * (width + 1)
+    v = int(round(float(val)))
+    sign = "2" if v < 0 else "1"
+    cap = (10 ** width) - 1
+    return f"{sign}{min(cap, abs(v)):0{width}d}"
+
+
+def _find_current_hour_index(data: dict) -> int:
+    hourly_times = (data.get("hourly") or {}).get("time") or []
+    cur_time = str((data.get("current") or {}).get("time") or "")
+    if not hourly_times or not cur_time:
+        return 0
+    prefix = cur_time[:13]  # YYYY-MM-DDTHH
+    for idx, t in enumerate(hourly_times):
+        if str(t)[:13] == prefix:
+            return idx
+    return 0
+
+
+def encode_weather_now_ext(data: dict) -> str:
+    """現在時刻・UTCオフセット・標高・現在時間の露点/積雪深/降水確率(計37桁)"""
+    cur = data.get("current") or {}
+    hourly = data.get("hourly") or {}
+    h_idx = _find_current_hour_index(data)
+
+    def _h(key: str):
+        arr = hourly.get(key)
+        if isinstance(arr, list) and h_idx < len(arr):
+            return arr[h_idx]
+        return None
+
+    offset_sec = data.get("utc_offset_seconds")
+    offset_min = (int(offset_sec) // 60) if offset_sec is not None else None
+    elev = data.get("elevation")
+    snow_m = _h("snow_depth")
+    snow_cm = (float(snow_m) * 100.0) if snow_m is not None else None
+
+    return "".join([
+        "1",
+        _enc_yyyymmddhhmm(cur.get("time")),
+        _enc_signed_int(offset_min, 4),
+        _enc_signed_int(elev, 4),
+        _enc_int(h_idx, 3),
+        _enc_s10_4(_h("dew_point_2m")),
+        _enc_int(snow_cm, 4),
+        _enc_int(_h("precipitation_probability"), 3),
+    ])
+
+
+def encode_weather_hourly(data: dict, max_len: int = 100000) -> str:
+    """OPEN_METEO_HOURLY の全14項目×最大360時間(15日分)を1変数にエンコードする。
+
+    フォーマット:
+      - ヘッダ16桁: "1" + 開始時刻YYYYMMDDHHmm(12) + 時間数(3)
+      - 各時間49桁:
+          temperature_2m(4) + pressure_msl(4) + weather_code(2)
+          + precipitation_probability(3) + precipitation(4)
+          + apparent_temperature(4) + dew_point_2m(4)
+          + wind_speed_10m(3) + wind_direction_10m(3) + wind_gusts_10m(3)
+          + snowfall(4) + rain(4) + snow_depth_cm(4) + cloud_cover(3)
+    """
+    hourly = data.get("hourly") or {}
+    times = hourly.get("time") or []
+    if not isinstance(times, list):
+        times = []
+
+    def _h(key: str, idx: int):
+        arr = hourly.get(key)
+        if isinstance(arr, list) and idx < len(arr):
+            return arr[idx]
+        return None
+
+    max_hours_by_len = max(0, (max_len - 16) // 49)
+    count = min(len(times), 360, max_hours_by_len)
+    start_time = times[0] if times else ""
+    parts = [f"1{_enc_yyyymmddhhmm(start_time)}{count:03d}"]
+    for i in range(count):
+        snow_m = _h("snow_depth", i)
+        snow_cm = (float(snow_m) * 100.0) if snow_m is not None else None
+        parts.append("".join([
+            _enc_s10_4(_h("temperature_2m", i)),
+            _enc_int(_h("pressure_msl", i), 4),
+            _enc_int(_h("weather_code", i), 2),
+            _enc_int(_h("precipitation_probability", i), 3),
+            _enc_u10_4(_h("precipitation", i)),
+            _enc_s10_4(_h("apparent_temperature", i)),
+            _enc_s10_4(_h("dew_point_2m", i)),
+            _enc_u10_3(_h("wind_speed_10m", i)),
+            _enc_int(_h("wind_direction_10m", i), 3),
+            _enc_u10_3(_h("wind_gusts_10m", i)),
+            _enc_u10_4(_h("snowfall", i)),
+            _enc_u10_4(_h("rain", i)),
+            _enc_int(snow_cm, 4),
+            _enc_int(_h("cloud_cover", i), 3),
+        ]))
+    return "".join(parts)[:max_len]
+
+
+# ==============================================================================
+# 3.5. 気象庁 防災気象情報 (r8 JSON) 警報・注意報取得 & TurboWarpエンコード
+# ==============================================================================
+GSI_REVERSE_GEOCODE_URL = "https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress"
+JMA_AREA_JSON_URL = "https://www.jma.go.jp/bosai/common/const/area.json"
+JMA_WARNING_R8_URL = "https://www.jma.go.jp/bosai/warning/data/r8/{office_code}.json"
+
+JMA_WARNING_LEVEL_MAP: dict[str, int] = {
+    # 特別警報 (レベル5相当)
+    "32": 5, "33": 5, "35": 5, "36": 5, "37": 5, "38": 5, "39": 5,
+    # 危険警報 (レベル4相当)
+    "43": 4, "48": 4, "49": 4,
+    # 警報 (レベル3相当)
+    "02": 3, "03": 3, "05": 3, "06": 3, "07": 3, "08": 3, "09": 3,
+    # 注意報 (レベル2)
+    "10": 2, "12": 2, "13": 2, "14": 2, "15": 2, "16": 2, "17": 2,
+    "19": 2, "20": 2, "21": 2, "22": 2, "23": 2, "24": 2, "25": 2,
+    "26": 2, "29": 2,
+}
+
+JMA_WARNING_NAME_MAP: dict[str, str] = {
+    "32": "暴風雪特別警報", "33": "大雨特別警報", "35": "暴風特別警報",
+    "36": "大雪特別警報", "37": "波浪特別警報", "38": "高潮特別警報",
+    "39": "土砂災害特別警報",
+    "43": "大雨危険警報", "48": "高潮危険警報", "49": "土砂災害危険警報",
+    "02": "暴風雪警報", "03": "大雨警報", "05": "暴風警報",
+    "06": "大雪警報", "07": "波浪警報", "08": "高潮警報",
+    "09": "土砂災害警報",
+    "10": "大雨注意報", "12": "大雪注意報", "13": "風雪注意報",
+    "14": "雷注意報", "15": "強風注意報", "16": "波浪注意報",
+    "17": "融雪注意報", "19": "高潮注意報", "20": "濃霧注意報",
+    "21": "乾燥注意報", "22": "なだれ注意報", "23": "低温注意報",
+    "24": "霜注意報", "25": "着氷注意報", "26": "着雪注意報",
+    "29": "土砂災害注意報",
+}
+
+_jma_cache_lock = threading.Lock()
+_jma_area_cache: dict = {"ts": 0.0, "data": None}
+_jma_office_cache: dict[str, tuple[float, list]] = {}
+_gsi_geocode_cache: dict[tuple[float, float], tuple[float, str]] = {}
+
+
+def _is_in_japan_bbox(lat: float, lon: float) -> bool:
+    return 20.0 <= lat <= 46.5 and 122.0 <= lon <= 155.0
+
+
+def _reverse_geocode_japan_muni(lat: float, lon: float) -> str:
+    """国土地理院逆ジオコーダで日本領土内か判定し、5桁市区町村コードを返す（国外/海上は空文字）。"""
+    if not _is_in_japan_bbox(lat, lon):
+        return ""
+    key = (round(lat, 4), round(lon, 4))
+    now = time.time()
+    with _jma_cache_lock:
+        cached = _gsi_geocode_cache.get(key)
+        if cached and (now - cached[0]) < 86400:
+            return cached[1]
+    resp = requests.get(
+        GSI_REVERSE_GEOCODE_URL,
+        params={"lat": f"{lat:.6f}", "lon": f"{lon:.6f}"},
+        timeout=6,
+    )
+    resp.raise_for_status()
+    data = resp.json() if resp.content else {}
+    results = data.get("results") if isinstance(data, dict) else None
+    muni_cd = ""
+    if isinstance(results, dict) and results.get("muniCd"):
+        muni_cd = str(results["muniCd"]).strip().zfill(5)
+    with _jma_cache_lock:
+        if len(_gsi_geocode_cache) > 512:
+            _gsi_geocode_cache.clear()
+        _gsi_geocode_cache[key] = (now, muni_cd)
+    return muni_cd
+
+
+def _get_jma_area_table() -> dict:
+    now = time.time()
+    with _jma_cache_lock:
+        if _jma_area_cache["data"] is not None and (now - _jma_area_cache["ts"]) < 86400:
+            return _jma_area_cache["data"]
+    resp = requests.get(JMA_AREA_JSON_URL, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    with _jma_cache_lock:
+        _jma_area_cache["ts"] = now
+        _jma_area_cache["data"] = data
+    return data
+
+
+def _resolve_jma_area_hierarchy(class20_code: str, area_data: dict) -> tuple[str, str, str]:
+    """class20コード(7桁)から (office_code, class10_code, area_name) を解決する。"""
+    offices = area_data.get("offices") or {}
+    class10s = area_data.get("class10s") or {}
+    class15s = area_data.get("class15s") or {}
+    class20s = area_data.get("class20s") or {}
+
+    info20 = class20s.get(class20_code)
+    if not isinstance(info20, dict):
+        return "", "", ""
+    area_name = str(info20.get("name") or "")
+    p15 = str(info20.get("parent") or "")
+    info15 = class15s.get(p15) or {}
+    p10 = str(info15.get("parent") or p15)
+    if p10 not in class10s and p15 in class10s:
+        p10 = p15
+    info10 = class10s.get(p10) or {}
+    office_code = str(info10.get("parent") or "")
+    if office_code not in offices:
+        office_code = ""
+    return office_code, (p10 if p10 in class10s else ""), area_name
+
+
+def _get_jma_warning_reports(office_code: str) -> list:
+    now = time.time()
+    with _jma_cache_lock:
+        cached = _jma_office_cache.get(office_code)
+        if cached and (now - cached[0]) < 120:
+            return cached[1]
+    url = JMA_WARNING_R8_URL.format(office_code=office_code)
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    reports = data if isinstance(data, list) else []
+    with _jma_cache_lock:
+        _jma_office_cache[office_code] = (now, reports)
+    return reports
+
+
+def _format_jma_mmddhhmm(iso_str) -> str:
+    if not iso_str or not isinstance(iso_str, str):
+        return "00000000"
+    m = re.match(r"^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})", iso_str.strip())
+    if not m:
+        return "00000000"
+    return "".join(m.groups())
+
+
+def _extract_active_jma_warnings(reports: list, class20_code: str, class10_code: str = "") -> list[dict]:
+    """r8形式の報配列から対象地域の発表中（発表・継続）の警報・注意報を抽出する。"""
+    def _collect(key_name: str, target_code: str) -> list[dict]:
+        found: dict[str, dict] = {}
+        for rep in reports:
+            if not isinstance(rep, dict):
+                continue
+            warning_obj = rep.get("warning") or {}
+            items = warning_obj.get(key_name) or []
+            if not isinstance(items, list):
+                continue
+            rep_dt = str(rep.get("reportDatetime") or "")
+            data_type = str(rep.get("dataTypeCode") or "")
+            for item in items:
+                if not isinstance(item, dict) or str(item.get("areaCode") or "") != target_code:
+                    continue
+                for kind in (item.get("kinds") or []):
+                    if not isinstance(kind, dict):
+                        continue
+                    status = str(kind.get("status") or "").strip()
+                    if status not in ("発表", "継続"):
+                        continue
+                    code = str(kind.get("code") or "").strip().zfill(2)
+                    if not code.isdigit():
+                        continue
+                    status_digit = "1" if status == "発表" else "2"
+                    prev = found.get(code)
+                    if prev is None or (status_digit == "1" and prev["status_digit"] != "1"):
+                        level = JMA_WARNING_LEVEL_MAP.get(code, 0)
+                        found[code] = {
+                            "code": code,
+                            "name": JMA_WARNING_NAME_MAP.get(code, f"コード{code}"),
+                            "status": status,
+                            "status_digit": status_digit,
+                            "level": level,
+                            "report_datetime": rep_dt,
+                            "report_mmddhhmm": _format_jma_mmddhhmm(rep_dt),
+                            "data_type": data_type,
+                        }
+        return sorted(found.values(), key=lambda x: (-x["level"], x["code"]))
+
+    res = _collect("class20Items", class20_code) if class20_code else []
+    if not res and class10_code:
+        res = _collect("class10Items", class10_code)
+    return res
+
+
+def fetch_jma_warnings_for_latlon(lat: float, lon: float) -> dict:
+    """緯度経度から日本領土内かを判定し、該当地域の気象庁r8警報・注意報を取得する。"""
+    muni_cd = _reverse_geocode_japan_muni(lat, lon)
+    if not muni_cd:
+        return {"in_japan": False, "class20_code": "", "office_code": "", "area_name": "", "warnings": []}
+    class20_code = f"{muni_cd}00"
+    try:
+        area_data = _get_jma_area_table()
+        office_code, class10_code, area_name = _resolve_jma_area_hierarchy(class20_code, area_data)
+        if not office_code:
+            return {
+                "in_japan": True,
+                "class20_code": class20_code,
+                "office_code": "",
+                "area_name": area_name,
+                "warnings": [],
+                "error": "office_code_not_found",
+            }
+        reports = _get_jma_warning_reports(office_code)
+        warnings = _extract_active_jma_warnings(reports, class20_code, class10_code)
+        return {
+            "in_japan": True,
+            "class20_code": class20_code,
+            "office_code": office_code,
+            "area_name": area_name,
+            "warnings": warnings,
+        }
+    except Exception as exc:
+        return {
+            "in_japan": True,
+            "class20_code": class20_code,
+            "office_code": "",
+            "area_name": "",
+            "warnings": [],
+            "error": str(exc),
+        }
+
+
+def encode_jma_warnings(info: dict, max_len: int = 100000) -> str:
+    """気象庁警報・注意報をTurboWarpクラウド変数向けの純粋な数字列にエンコードする。
+
+    フォーマット:
+      - 日本国外/海上: "0"
+      - 日本国内(取得エラー): "9" + class20(7桁)
+      - 日本国内(正常): "1" + class20(7桁) + office(6桁) + 件数(2桁)
+        + 各件12桁[code(2) + status(1: 1=発表,2=継続) + level(1) + MMDDHHmm(8)]
+    """
+    if not info or not info.get("in_japan"):
+        return "0"
+    class20 = re.sub(r"\D", "", str(info.get("class20_code") or "")).zfill(7)[:7]
+    if info.get("error"):
+        return f"9{class20}"[:max_len]
+    office = re.sub(r"\D", "", str(info.get("office_code") or "")).zfill(6)[:6]
+    warnings = list(info.get("warnings") or [])
+    if len(warnings) > 99:
+        warnings = warnings[:99]
+    parts = [f"1{class20}{office}{len(warnings):02d}"]
+    for w in warnings:
+        code = re.sub(r"\D", "", str(w.get("code") or "")).zfill(2)[:2]
+        st = "1" if str(w.get("status_digit") or "") == "1" else "2"
+        lv = str(max(0, min(9, int(w.get("level") or 0))))
+        mmddhhmm = re.sub(r"\D", "", str(w.get("report_mmddhhmm") or "")).zfill(8)[:8]
+        parts.append(f"{code}{st}{lv}{mmddhhmm}")
+    return "".join(parts)[:max_len]
+
+
+def _env_tw_or_scratch(suffix: str, default: str = "") -> str:
+    """TURBOWARP_<suffix> と SCRATCH_<suffix> のどちらも受け付ける（TURBOWARP_ 優先）。"""
+    return (
+        os.environ.get(f"TURBOWARP_{suffix}", "").strip()
+        or os.environ.get(f"SCRATCH_{suffix}", "").strip()
+        or default
+    )
+
+
 TURBOWARP_CLOUD_WS = "wss://clouddata.turbowarp.org"
+TURBOWARP_MAX_CLOUD_LEN = int(_env_tw_or_scratch("MAX_CLOUD_LEN", "100000"))
 
 
 def _run_scratch_loop() -> None:
@@ -970,30 +1345,22 @@ def _run_scratch_loop() -> None:
     global _scratch_running, _scratch_error
     import websocket
 
-    cloud_ws_url = os.environ.get("TURBOWARP_CLOUD_WS", TURBOWARP_CLOUD_WS).strip() or TURBOWARP_CLOUD_WS
-    project_id = (
-        os.environ.get("TURBOWARP_PROJECT_ID", "").strip()
-        or os.environ.get("SCRATCH_PROJECT_ID", "").strip()
-    )
-    eq_project_id = (
-        os.environ.get("TURBOWARP_EQ_PROJECT_ID", "").strip()
-        or os.environ.get("SCRATCH_EQ_PROJECT_ID", "").strip()
-        or project_id
-    )
-    tw_username = (
-        os.environ.get("TURBOWARP_USERNAME", "").strip()
-        or os.environ.get("SCRATCH_USERNAME", "").strip()
-        or "tw_backend"
-    )
+    cloud_ws_url = _env_tw_or_scratch("CLOUD_WS", TURBOWARP_CLOUD_WS)
+    project_id = _env_tw_or_scratch("PROJECT_ID")
+    eq_project_id = _env_tw_or_scratch("EQ_PROJECT_ID") or project_id
+    tw_username = _env_tw_or_scratch("USERNAME", "tw_backend")
     # TurboWarp ユーザー名は英数字と _ - のみ・長さ制限に収める
     tw_username = re.sub(r"[^A-Za-z0-9_-]", "", tw_username)[:20] or "tw_backend"
 
-    lat_var = os.environ.get("SCRATCH_LAT_VAR", "lat").strip().lstrip("☁ ")
-    lon_var = os.environ.get("SCRATCH_LON_VAR", "lon").strip().lstrip("☁ ")
-    weather_var = os.environ.get("SCRATCH_WEATHER_VAR", "weather").strip().lstrip("☁ ")
-    temp_var = os.environ.get("SCRATCH_TEMP_VAR", "temp").strip().lstrip("☁ ")
-    weather_now_var = os.environ.get("SCRATCH_WEATHER_NOW_VAR", "weather_now").strip().lstrip("☁ ")
-    eq_var = os.environ.get("SCRATCH_EQ_VAR", "eq").strip().lstrip("☁ ")
+    lat_var = _env_tw_or_scratch("LAT_VAR", "lat").lstrip("☁ ")
+    lon_var = _env_tw_or_scratch("LON_VAR", "lon").lstrip("☁ ")
+    weather_var = _env_tw_or_scratch("WEATHER_VAR", "weather").lstrip("☁ ")
+    temp_var = _env_tw_or_scratch("TEMP_VAR", "temp").lstrip("☁ ")
+    weather_now_var = _env_tw_or_scratch("WEATHER_NOW_VAR", "weather_now").lstrip("☁ ")
+    eq_var = _env_tw_or_scratch("EQ_VAR", "eq").lstrip("☁ ")
+    alert_var = _env_tw_or_scratch("ALERT_VAR", "weather_alert").lstrip("☁ ")
+    daily_all_var = _env_tw_or_scratch("DAILY_VAR", "daily_all").lstrip("☁ ")
+    hourly_var = _env_tw_or_scratch("HOURLY_VAR", "weather_hourly").lstrip("☁ ")
 
     send_lock = threading.Lock()
     active_ws_ref: list = [None]
@@ -1003,12 +1370,15 @@ def _run_scratch_loop() -> None:
         if ws_obj is None or not pid:
             return
         name = var_name if var_name.startswith("☁ ") else f"☁ {var_name}"
+        val_str = str(value)
+        if len(val_str) > TURBOWARP_MAX_CLOUD_LEN:
+            val_str = val_str[:TURBOWARP_MAX_CLOUD_LEN]
         payload = json.dumps({
             "method": "set",
             "user": tw_username,
             "project_id": str(pid),
             "name": name,
-            "value": str(value),
+            "value": val_str,
         })
         with send_lock:
             ws_obj.send(payload)
@@ -1113,16 +1483,28 @@ def _run_scratch_loop() -> None:
                         temp_c = float(cur.get("temperature_2m", cur.get("temperature", 0.0)))
                         simple_code = map_open_meteo_code(wmo)
                         encoded_temp = encode_two_digit_rule(temp_c, decimals=1)
-                        now_pack = encode_weather_now(raw_data)
-                        daily_packs = encode_weather_daily_chunks(raw_data)
+                        now_pack = encode_weather_now(raw_data) + encode_weather_now_ext(raw_data)
+                        daily_all_pack = encode_weather_daily_all(raw_data)
                         _tw_send_set(ws, main_pid, weather_var, simple_code)
                         time.sleep(0.15)
                         _tw_send_set(ws, main_pid, temp_var, encoded_temp)
                         time.sleep(0.15)
                         _tw_send_set(ws, main_pid, weather_now_var, now_pack)
-                        for idx, d_pack in enumerate(daily_packs, start=1):
+                        time.sleep(0.15)
+                        _tw_send_set(ws, main_pid, daily_all_var, daily_all_pack)
+                        hourly_pack = encode_weather_hourly(raw_data, max_len=TURBOWARP_MAX_CLOUD_LEN)
+                        time.sleep(0.15)
+                        _tw_send_set(ws, main_pid, hourly_var, hourly_pack)
+                        try:
+                            jma_info = fetch_jma_warnings_for_latlon(lat_v, lon_v)
+                            alert_pack = encode_jma_warnings(jma_info, max_len=TURBOWARP_MAX_CLOUD_LEN)
                             time.sleep(0.15)
-                            _tw_send_set(ws, main_pid, f"daily_{idx}", d_pack)
+                            _tw_send_set(ws, main_pid, alert_var, alert_pack)
+                            if jma_info.get("in_japan"):
+                                w_names = ", ".join(f"{w['name']}({w['status']})" for w in jma_info.get("warnings") or []) or "なし"
+                                print(f"[turbowarp_alert] {jma_info.get('area_name') or jma_info.get('class20_code')} -> {w_names}", flush=True)
+                        except Exception as jma_exc:
+                            print(f"[turbowarp_alert] jma warning error: {jma_exc}", flush=True)
                     except Exception as exc:
                         print(f"[turbowarp_weather] weather/send error: {exc}", flush=True)
         except Exception as exc:
@@ -1476,19 +1858,41 @@ def upload_to_storage_to(
                 tls_local.session = sess
             offset = (part_num - 1) * part_size
             part_len = min(part_size, max(0, file_size - offset))
-            with file_path.open("rb") as pf:
-                reader = ProgressFileSliceReader(pf, offset, part_len, on_bytes_sent)
-                put_resp = sess.put(
-                    part_urls[part_num],
-                    data=reader,
-                    headers={"Content-Length": str(part_len)},
-                    proxies=proxies,
-                    timeout=(15, 180),
-                )
-            if not put_resp.ok:
-                raise RuntimeError(f"Part {part_num} PUT failed ({put_resp.status_code})")
-            print(f"[{tag}] storage.to part {part_num}/{total_parts} done", flush=True)
-            return {"partNumber": part_num, "etag": put_resp.headers.get("ETag", "")}
+            max_tries = 4
+            for attempt in range(1, max_tries + 1):
+                attempt_sent = 0
+
+                def _part_cb(n: int) -> None:
+                    nonlocal attempt_sent
+                    attempt_sent += n
+                    on_bytes_sent(n)
+
+                try:
+                    with file_path.open("rb") as pf:
+                        reader = ProgressFileSliceReader(pf, offset, part_len, _part_cb)
+                        put_resp = sess.put(
+                            part_urls[part_num],
+                            data=reader,
+                            headers={"Content-Length": str(part_len)},
+                            proxies=proxies,
+                            timeout=(15, 180),
+                        )
+                    if put_resp.ok:
+                        print(f"[{tag}] storage.to part {part_num}/{total_parts} done", flush=True)
+                        return {"partNumber": part_num, "etag": put_resp.headers.get("ETag", "")}
+                    if put_resp.status_code in (429, 500, 502, 503, 504) and attempt < max_tries:
+                        print(f"[{tag}] storage.to part {part_num} HTTP {put_resp.status_code}, retry {attempt}/{max_tries - 1}", flush=True)
+                        on_bytes_sent(-attempt_sent)
+                        time.sleep(1.5 * attempt)
+                        continue
+                    raise RuntimeError(f"Part {part_num} PUT failed ({put_resp.status_code})")
+                except requests.exceptions.RequestException as exc:
+                    if attempt < max_tries:
+                        print(f"[{tag}] storage.to part {part_num} error ({exc}), retry {attempt}/{max_tries - 1}", flush=True)
+                        on_bytes_sent(-attempt_sent)
+                        time.sleep(1.5 * attempt)
+                        continue
+                    raise RuntimeError(f"Part {part_num} PUT failed: {exc}")
 
         uploaded_parts: list[dict] = []
         try:

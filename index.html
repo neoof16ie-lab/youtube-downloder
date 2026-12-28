@@ -243,6 +243,7 @@
             <p id="video-meta" class="video-meta"></p>
             <div class="options">
               <select id="format-select">
+                <option value="best_webm" selected>最高画質 (可能なら WEBM)</option>
                 <option value="best_mp4">最高画質 (MP4)</option>
                 <option value="1080p">フルHD (1080p以下 MP4)</option>
                 <option value="720p">標準画質 (720p以下 MP4)</option>
@@ -250,6 +251,20 @@
                 <option value="audio_m4a">音声のみ (M4A)</option>
               </select>
               <button id="download-btn" class="btn-download" type="button">取得してアップロード</button>
+            </div>
+            <div class="options" style="margin-top: 8px; flex-wrap: wrap; gap: 6px; font-size: 12px;">
+              <label style="display:flex;align-items:center;gap:4px;">開始
+                <input id="trim-start" type="text" placeholder="例: 00:30" style="width:90px;padding:6px 8px;" />
+              </label>
+              <label style="display:flex;align-items:center;gap:4px;">終了
+                <input id="trim-end" type="text" placeholder="例: 01:45" style="width:90px;padding:6px 8px;" />
+              </label>
+              <label style="display:flex;align-items:center;gap:4px;">切り抜き形式
+                <select id="trim-format" style="padding:6px 8px;">
+                  <option value="webm">WEBM</option>
+                  <option value="mp4">MP4</option>
+                </select>
+              </label>
             </div>
           </div>
         </div>
@@ -468,7 +483,14 @@
         const res = await fetch("/api/download", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: currentUrl, preset: formatSelect.value, vpn: vpnSelect.value || "" })
+          body: JSON.stringify({
+            url: currentUrl,
+            preset: formatSelect.value,
+            vpn: vpnSelect.value || "",
+            start_time: (document.getElementById("trim-start")?.value || "").trim(),
+            end_time: (document.getElementById("trim-end")?.value || "").trim(),
+            trim_format: (document.getElementById("trim-format")?.value || "mp4")
+          })
         });
         const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "ジョブの作成に失敗しました");

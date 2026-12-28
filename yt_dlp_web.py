@@ -2107,8 +2107,9 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start
     apply_proxy_if_needed(ydl_opts, url, vpn_id)
 
     if preset == "best_webm":
-        ydl_opts["format"] = "bv*[ext=webm]+ba[ext=webm]/bv*+ba/b"
-        ydl_opts["merge_output_format"] = "webm"
+        # 可能ならネイティブ WEBM を優先し、非対応コーデック(H.264/AAC等)のときは自動で MP4/MKV に結合する
+        ydl_opts["format"] = "bv*[ext=webm]+ba[ext=webm]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+        ydl_opts["merge_output_format"] = "webm/mp4/mkv"
     elif preset == "best_mp4":
         ydl_opts["format"] = "bv*+ba/b"
         ydl_opts["merge_output_format"] = "mp4"

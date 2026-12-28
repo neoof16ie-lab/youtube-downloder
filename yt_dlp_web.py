@@ -1970,7 +1970,81 @@ def upload_to_storage_to(
     return file_info
 
 
-def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> None:
+def _parse_time_seconds(val) -> float | None:
+    """空文字は None、SS / MM:SS / HH:MM:SS を秒数(float)に変換する。不正値は ValueError。"""
+    s = str(val or "").strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"時刻形式が不正です: {s}")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        raise ValueError(f"時刻形式が不正です: {s}")
+    if any(n < 0 for n in nums):
+        raise ValueError("時刻は0以上で指定してください。")
+    if len(nums) == 1:
+        return nums[0]
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    return nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+
+def _trim_media_with_ffmpeg(
+    src_path: Path,
+    dst_path: Path,
+    start_sec: float | None,
+    end_sec: float | None,
+    out_fmt: str,
+    threads: int,
+) -> None:
+    """ffmpeg で指定区間を切り抜き、MP4 または WEBM で出力する。"""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("区間切り抜きに必要な ffmpeg が見つかりません。")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if start_sec is not None:
+        cmd += ["-ss", f"{start_sec:.3f}"]
+    cmd += ["-i", str(src_path)]
+    if end_sec is not None:
+        if start_sec is not None:
+            dur = end_sec - start_sec
+            if dur <= 0:
+                raise ValueError("終了時刻は開始時刻より後にしてください。")
+            cmd += ["-t", f"{dur:.3f}"]
+        else:
+            cmd += ["-to", f"{end_sec:.3f}"]
+
+    if out_fmt == "webm":
+        cmd += [
+            "-c:v", "libvpx-vp9",
+            "-crf", "32",
+            "-b:v", "0",
+            "-deadline", "good",
+            "-cpu-used", "4",
+            "-row-mt", "1",
+            "-threads", str(threads),
+            "-c:a", "libopus",
+            "-b:a", "128k",
+        ]
+    else:
+        cmd += [
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "22",
+            "-threads", str(threads),
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+        ]
+    cmd.append(str(dst_path))
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if proc.returncode != 0 or not dst_path.exists():
+        err_tail = (proc.stderr or "").strip()[-300:]
+        raise RuntimeError(f"区間切り抜きに失敗しました: {err_tail}")
+
+
+def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start_sec: float | None = None, end_sec: float | None = None, trim_format: str = "mp4") -> None:
     global is_busy, _wireproxy_proc
     tag = job_id[:8]
 
@@ -2032,7 +2106,10 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
     ydl_opts["postprocessor_args"] = {"ffmpeg": ["-threads", str(ffmpeg_threads)]}
     apply_proxy_if_needed(ydl_opts, url, vpn_id)
 
-    if preset == "best_mp4":
+    if preset == "best_webm":
+        ydl_opts["format"] = "bv*[ext=webm]+ba[ext=webm]/bv*+ba/b"
+        ydl_opts["merge_output_format"] = "webm"
+    elif preset == "best_mp4":
         ydl_opts["format"] = "bv*+ba/b"
         ydl_opts["merge_output_format"] = "mp4"
     elif preset == "1080p":
@@ -2058,7 +2135,7 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
             is_busy = False
         return
 
-    if preset in ("best_mp4", "1080p", "720p", "audio_mp3") and not shutil.which("ffmpeg"):
+    if preset in ("best_webm", "best_mp4", "1080p", "720p", "audio_mp3") and not shutil.which("ffmpeg"):
         print(f"[{tag}] WARNING: ffmpeg not found in PATH! Video+audio merging may fail.", flush=True)
 
     target_path: Path | None = None
@@ -2079,6 +2156,23 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
         target_path = matched[0] if matched else prepared
         if not target_path.exists():
             raise FileNotFoundError("ダウンロード後のファイルが見つかりませんでした。")
+
+        if start_sec is not None or end_sec is not None:
+            out_ext = "webm" if trim_format == "webm" else "mp4"
+            trimmed_path = DOWNLOAD_DIR / f"{job_id}_trimmed.{out_ext}"
+            with jobs_lock:
+                job.status = "processing"
+                job.progress = 99.0
+                job.speed = ""
+                job.eta = ""
+            print(f"[{tag}] trimming ({start_sec} -> {end_sec}) to {out_ext} with {ffmpeg_threads} threads", flush=True)
+            _trim_media_with_ffmpeg(target_path, trimmed_path, start_sec, end_sec, out_ext, ffmpeg_threads)
+            try:
+                if target_path != trimmed_path and target_path.exists():
+                    target_path.unlink()
+            except Exception:
+                pass
+            target_path = trimmed_path
 
         if video_title:
             safe_title = sanitize_filename(video_title)[:180]
@@ -2762,8 +2856,20 @@ def start_download():
 
     payload = request.get_json(silent=True) or {}
     url = (payload.get("url") or "").strip()
-    preset = payload.get("preset", "best_mp4")
+    preset = payload.get("preset", "best_webm")
     vpn_id = str(payload.get("vpn") or "").strip()
+    try:
+        start_sec = _parse_time_seconds(payload.get("start_time"))
+        end_sec = _parse_time_seconds(payload.get("end_time"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+        return jsonify({"error": "終了時刻は開始時刻より後にしてください。"}), 400
+    raw_trim_fmt = str(payload.get("trim_format") or "").strip().lower()
+    if raw_trim_fmt in ("mp4", "webm"):
+        trim_format = raw_trim_fmt
+    else:
+        trim_format = "webm" if preset == "best_webm" else "mp4"
 
     ok, err = is_safe_public_url(url)
     if not ok:
@@ -2779,7 +2885,7 @@ def start_download():
         JOBS[job_id] = DownloadJob(job_id=job_id)
 
     try:
-        executor.submit(run_download_job, job_id, url, preset, vpn_id)
+        executor.submit(run_download_job, job_id, url, preset, vpn_id, start_sec, end_sec, trim_format)
     except Exception as exc:
         with process_lock:
             is_busy = False

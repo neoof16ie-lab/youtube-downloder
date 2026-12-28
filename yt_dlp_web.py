@@ -2028,6 +2028,8 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "") -> No
         "max_filesize": MAX_FILESIZE_MB * 1024 * 1024,
         "progress_hooks": [progress_hook],
     }
+    ffmpeg_threads = max(1, int(os.environ.get("FFMPEG_THREADS", "3")))
+    ydl_opts["postprocessor_args"] = {"ffmpeg": ["-threads", str(ffmpeg_threads)]}
     apply_proxy_if_needed(ydl_opts, url, vpn_id)
 
     if preset == "best_mp4":

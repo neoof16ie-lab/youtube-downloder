@@ -2434,6 +2434,7 @@ def index():
         "index.html",
         max_mb=MAX_FILESIZE_MB,
         expiry_days=STORAGE_TO_EXPIRY_DAYS,
+        is_admin=_is_admin_authenticated(),
     )
 
 
@@ -2842,29 +2843,65 @@ def terms_page():
   <title>利用規約</title>
   <style>
     :root {{ color-scheme: dark; }}
+    * {{ box-sizing: border-box; }}
     body {{
       margin: 0;
-      padding: 32px 16px 64px;
-      background: #0f172a;
-      color: #e2e8f0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", sans-serif;
-      line-height: 1.7;
+      min-height: 100vh;
+      padding: 40px 16px 64px;
+      background:
+        radial-gradient(880px 460px at 15% -10%, rgba(59, 130, 246, 0.22), transparent 60%),
+        radial-gradient(720px 420px at 90% 5%, rgba(6, 182, 212, 0.16), transparent 60%),
+        #050a14;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+      line-height: 1.75;
     }}
     .wrap {{
-      max-width: 760px;
+      max-width: 780px;
       margin: 0 auto;
-      background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 14px;
-      padding: 28px 24px;
+      background: rgba(15, 23, 42, 0.78);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 20px;
+      padding: 32px 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
     }}
-    h1 {{ font-size: 22px; margin: 0 0 12px; color: #f8fafc; }}
-    h2 {{ font-size: 16px; margin: 24px 0 8px; color: #38bdf8; }}
+    h1 {{
+      font-size: 26px;
+      margin: 0 0 10px;
+      font-weight: 800;
+      background: linear-gradient(120deg, #f8fafc 20%, #93c5fd 65%, #5eead4 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }}
+    h2 {{
+      font-size: 15px;
+      margin: 24px 0 8px;
+      padding: 6px 12px;
+      border-left: 3px solid #38bdf8;
+      background: rgba(56, 189, 248, 0.07);
+      border-radius: 0 8px 8px 0;
+      color: #e0f2fe;
+    }}
     p, li {{ font-size: 14px; color: #cbd5e1; }}
-    ol {{ padding-left: 20px; margin: 6px 0 0; }}
-    a {{ color: #38bdf8; text-decoration: none; }}
+    ol {{ padding-left: 22px; margin: 6px 0 0; }}
+    li {{ margin-bottom: 4px; }}
+    a {{ color: #7dd3fc; text-decoration: none; }}
     a:hover {{ text-decoration: underline; }}
-    .meta {{ margin-top: 28px; padding-top: 16px; border-top: 1px solid #334155; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+    .meta {{
+      margin-top: 28px;
+      padding-top: 16px;
+      border-top: 1px solid rgba(148, 163, 184, 0.18);
+      font-size: 12px;
+      color: #94a3b8;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }}
   </style>
 </head>
 <body>

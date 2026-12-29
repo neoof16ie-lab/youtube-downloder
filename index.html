@@ -210,6 +210,25 @@
       align-items: center;
       margin-top: 0.55rem;
     }
+    .share-expiry {
+      display: none;
+      margin-top: 0.65rem;
+      padding: 0.42rem 0.72rem;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.48);
+      border: 1px solid rgba(16, 185, 129, 0.25);
+      color: #e2e8f0;
+      font-size: 0.84rem;
+      line-height: 1.45;
+    }
+    .share-expiry strong {
+      color: #6ee7b7;
+      font-weight: 600;
+    }
+    .share-expiry .expiry-rel {
+      color: #cbd5e1;
+      margin-left: 0.35rem;
+    }
     .share-link {
       color: #38bdf8;
       word-break: break-all;
@@ -471,6 +490,7 @@
           <a id="share-link" class="share-link" href="#" target="_blank" rel="noopener noreferrer"></a>
           <button id="copy-btn" class="btn-copy" type="button">URLをコピー</button>
         </div>
+        <div id="share-expiry" class="share-expiry"></div>
       </div>
 
       <div id="progress-wrap" class="progress-wrap">
@@ -672,6 +692,48 @@
     const statusEl = document.getElementById("status");
     const shareBox = document.getElementById("share-box");
     const shareMeta = document.getElementById("share-meta");
+    const shareExpiry = document.getElementById("share-expiry");
+
+    function formatExpiryInfo(isoStr) {
+      if (!isoStr) return null;
+      const ms = Date.parse(isoStr);
+      if (Number.isNaN(ms)) {
+        return { abs: isoStr, rel: "" };
+      }
+      const d = new Date(ms);
+      const parts = Object.fromEntries(
+        new Intl.DateTimeFormat("ja-JP", {
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          weekday: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        }).formatToParts(d).map(p => [p.type, p.value])
+      );
+      const abs = `${parts.year}/${parts.month}/${parts.day}(${parts.weekday}) ${parts.hour}:${parts.minute} まで`;
+      const diffMs = ms - Date.now();
+      let rel = "";
+      if (diffMs <= 0) {
+        rel = "（期限切れ）";
+      } else {
+        const totalMin = Math.floor(diffMs / 60000);
+        const days = Math.floor(totalMin / 1440);
+        const hours = Math.floor((totalMin % 1440) / 60);
+        const mins = totalMin % 60;
+        if (days > 0) {
+          rel = `（あと${days}日${hours > 0 ? `${hours}時間` : ""}）`;
+        } else if (hours > 0) {
+          rel = `（あと${hours}時間${mins > 0 ? `${mins}分` : ""}）`;
+        } else if (mins > 0) {
+          rel = `（あと${mins}分）`;
+        } else {
+          rel = "（まもなく終了）";
+        }
+      }
+      return { abs, rel };
+    }
     const shareLink = document.getElementById("share-link");
     const copyBtn = document.getElementById("copy-btn");
     const progressWrap = document.getElementById("progress-wrap");
@@ -908,7 +970,24 @@
               progressLabel.textContent = "完了";
               progressStats.textContent = "";
 
-              shareMeta.textContent = `アップロード完了: ${st.filename}${st.human_size ? ` (${st.human_size})` : ""}${st.expires_at ? ` / 有効期限: ${st.expires_at}` : ""}`;
+              shareMeta.textContent = `アップロード完了: ${st.filename}${st.human_size ? ` (${st.human_size})` : ""}`;
+              const expInfo = formatExpiryInfo(st.expires_at);
+              if (expInfo) {
+                shareExpiry.textContent = "";
+                const label = document.createElement("strong");
+                label.textContent = "有効期限: ";
+                shareExpiry.appendChild(label);
+                shareExpiry.appendChild(document.createTextNode(expInfo.abs));
+                if (expInfo.rel) {
+                  const relSpan = document.createElement("span");
+                  relSpan.className = "expiry-rel";
+                  relSpan.textContent = expInfo.rel;
+                  shareExpiry.appendChild(relSpan);
+                }
+                shareExpiry.style.display = "block";
+              } else {
+                shareExpiry.style.display = "none";
+              }
               shareLink.href = st.share_url;
               shareLink.textContent = st.share_url;
               shareBox.style.display = "block";

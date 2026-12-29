@@ -1981,7 +1981,7 @@ def _summarize_user_error(exc, prefix: str = "処理に失敗しました") -> s
         return "YouTube 側のボット確認でブロックされました。VPN 地域を変えるか、少し時間をおいてお試しください。"
     if any(k in low for k in ("not available in your country", "geo-restricted", "not made this video available")):
         return "現在の接続地域からは取得できない動画です。別の VPN 地域に切り替えてお試しください。"
-    if any(k in raw for k in ("配信終了", "配信期間", "期限切れ", "公開終了", "公開期間")) or any(
+    if any(k in raw for k in ("配信終了", "配信期間", "期限切れ", "公開終了", "公開期間", "対象が存在しません")) or any(
         k in low
         for k in (
             "expired",

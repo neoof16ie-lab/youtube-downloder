@@ -1970,6 +1970,36 @@ def upload_to_storage_to(
     return file_info
 
 
+def _summarize_user_error(exc, prefix: str = "処理に失敗しました") -> str:
+    """生の例外・ANSIコード・長文エラーを隠し、利用者向けの簡潔な日本語に要約する。"""
+    raw = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(exc or "")).strip()
+    low = raw.lower()
+
+    if any(k in raw for k in ("終了時刻", "時刻形式", "区間切り抜き", "ダウンロード後のファイルが見つかりません", "不正なフォーマット")):
+        return raw[:120]
+    if any(k in low for k in ("not a bot", "sign in to confirm", "use --cookies")):
+        return "YouTube 側のボット確認でブロックされました。VPN 地域を変えるか、少し時間をおいてお試しください。"
+    if any(k in low for k in ("not available in your country", "geo-restricted", "not made this video available")):
+        return "現在の接続地域からは取得できない動画です。別の VPN 地域に切り替えてお試しください。"
+    if any(k in low for k in ("private video", "video unavailable", "has been removed", "this video is unavailable", "404")):
+        return "動画が非公開・削除済み、または取得できない状態です。"
+    if any(k in low for k in ("drm", "encrypted", "copyright")):
+        return "保護された動画（DRM・権利制限など）のため取得できません。"
+    if "unsupported url" in low:
+        return "対応していない URL です。"
+    if any(k in low for k in ("larger than max-filesize", "max_filesize", "file is larger")):
+        return f"ファイルサイズが上限（{MAX_FILESIZE_MB}MB）を超えています。低画質や区間切り抜きをお試しください。"
+    if any(k in low for k in ("postprocessing", "ffmpeg", "stream #")):
+        return "動画の結合・変換処理に失敗しました。別の画質または形式（MP4など）をお試しください。"
+    if any(k in low for k in ("storage.to", "put failed", "part ")):
+        return "アップロード先への送信に失敗しました。少し待ってから再試行してください。"
+    if any(k in low for k in ("429", "too many requests")):
+        return "リクエスト制限がかかりました。しばらく待ってから再試行してください。"
+    if any(k in low for k in ("timed out", "timeout", "connection refused", "newconnectionerror", "socks", "proxy", "name or service not known")):
+        return "通信がタイムアウトまたは失敗しました。接続地域（VPN）を変更するか再試行してください。"
+    return f"{prefix}。時間をおいて再試行するか、別の形式・接続地域をお試しください。"
+
+
 def _parse_time_seconds(val) -> float | None:
     """空文字は None、SS / MM:SS / HH:MM:SS を秒数(float)に変換する。不正値は ValueError。"""
     s = str(val or "").strip()
@@ -2382,7 +2412,7 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start
         print(f"[{tag}] error: {exc}", flush=True)
         with jobs_lock:
             job.status = "error"
-            job.error = f"処理に失敗しました: {exc}"
+            job.error = _summarize_user_error(exc, "処理に失敗しました")
     finally:
         for leftover in DOWNLOAD_DIR.glob(f"{job_id}_*"):
             try:
@@ -3018,7 +3048,8 @@ def get_video_info():
         gc.collect()
         return jsonify(res)
     except Exception as exc:
-        return jsonify({"error": f"動画情報の取得に失敗しました: {exc}"}), 400
+        print(f"[info] error: {exc}", flush=True)
+        return jsonify({"error": _summarize_user_error(exc, "動画情報の取得に失敗しました")}), 400
 
 
 @app.post("/api/download")

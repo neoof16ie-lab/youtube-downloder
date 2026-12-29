@@ -2107,9 +2107,9 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start
     apply_proxy_if_needed(ydl_opts, url, vpn_id)
 
     if preset == "best_webm":
-        # 可能ならネイティブ WEBM を優先し、非対応コーデック(H.264/AAC等)のときは自動で MP4/MKV に結合する
+        # 可能ならネイティブ WEBM を優先し、非対応コーデック(H.264/AAC等)のときは自動で MP4 に結合する
         ydl_opts["format"] = "bv*[ext=webm]+ba[ext=webm]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
-        ydl_opts["merge_output_format"] = "webm/mp4/mkv"
+        ydl_opts["merge_output_format"] = "webm/mp4"
     elif preset == "best_mp4":
         ydl_opts["format"] = "bv*+ba/b"
         ydl_opts["merge_output_format"] = "mp4"
@@ -2157,6 +2157,45 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start
         target_path = matched[0] if matched else prepared
         if not target_path.exists():
             raise FileNotFoundError("ダウンロード後のファイルが見つかりませんでした。")
+
+        if target_path.suffix.lower() == ".mkv" and start_sec is None and end_sec is None:
+            mp4_path = DOWNLOAD_DIR / f"{job_id}_converted.mp4"
+            if not shutil.which("ffmpeg"):
+                raise RuntimeError(".mkv を .mp4 に変換するための ffmpeg が見つかりません。")
+            with jobs_lock:
+                job.status = "processing"
+                job.progress = 99.0
+                job.speed = ""
+                job.eta = ""
+            print(f"[{tag}] converting .mkv -> .mp4 (threads={ffmpeg_threads})", flush=True)
+            cmd_copy = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(target_path),
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                str(mp4_path),
+            ]
+            proc = subprocess.run(cmd_copy, capture_output=True, text=True, timeout=1800)
+            if proc.returncode != 0 or not mp4_path.exists():
+                cmd_enc = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(target_path),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                    "-threads", str(ffmpeg_threads),
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    str(mp4_path),
+                ]
+                proc = subprocess.run(cmd_enc, capture_output=True, text=True, timeout=1800)
+                if proc.returncode != 0 or not mp4_path.exists():
+                    err_tail = (proc.stderr or "").strip()[-300:]
+                    raise RuntimeError(f".mkv -> .mp4 変換に失敗しました: {err_tail}")
+            try:
+                if target_path != mp4_path and target_path.exists():
+                    target_path.unlink()
+            except Exception:
+                pass
+            target_path = mp4_path
 
         if start_sec is not None or end_sec is not None:
             out_ext = "webm" if trim_format == "webm" else "mp4"
@@ -2784,6 +2823,103 @@ def select_vpn():
         "status_text": info["status_text"],
         "color": info["color"],
     })
+
+
+@app.get("/terms")
+def terms_page():
+    service_name = os.environ.get("SERVICE_NAME", "本サービス").strip() or "本サービス"
+    contact = os.environ.get("TERMS_CONTACT", "").strip()
+    contact_html = (
+        f"権利侵害の申告や削除依頼は {contact} までご連絡ください。"
+        if contact
+        else "権利侵害の申告や削除依頼は運営者までご連絡ください。"
+    )
+    html = f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>利用規約</title>
+  <style>
+    :root {{ color-scheme: dark; }}
+    body {{
+      margin: 0;
+      padding: 32px 16px 64px;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", sans-serif;
+      line-height: 1.7;
+    }}
+    .wrap {{
+      max-width: 760px;
+      margin: 0 auto;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 28px 24px;
+    }}
+    h1 {{ font-size: 22px; margin: 0 0 12px; color: #f8fafc; }}
+    h2 {{ font-size: 16px; margin: 24px 0 8px; color: #38bdf8; }}
+    p, li {{ font-size: 14px; color: #cbd5e1; }}
+    ol {{ padding-left: 20px; margin: 6px 0 0; }}
+    a {{ color: #38bdf8; text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    .meta {{ margin-top: 28px; padding-top: 16px; border-top: 1px solid #334155; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>利用規約</h1>
+    <p>本規約は、{service_name}（以下「本サービス」）の利用条件を定めるものです。ユーザーは本サービスを利用した時点で、本規約に同意したものとみなします。</p>
+
+    <h2>第1条（サービス内容と自己責任）</h2>
+    <ol>
+      <li>本サービスは、ユーザーが指定した URL のメディアデータを処理し、一時的な共有リンクを発行するツールです。</li>
+      <li>ユーザーは、本サービスを通じて処理するすべてのコンテンツについて、著作権・利用規約・その他適用される法令を遵守する責任を負います。</li>
+    </ol>
+
+    <h2>第2条（禁止事項）</h2>
+    <ol>
+      <li>著作権、著作隣接権、プライバシー権、その他の権利を侵害する行為</li>
+      <li>違法なコンテンツ、児童ポルノ、マルウェア、公序良俗に反するコンテンツの取得・共有</li>
+      <li>対象サイトまたは本サービスの利用規約・アクセス制限を不当に回避・妨害する行為</li>
+      <li>過度な連続アクセスや負荷をかける行為、自動化ツールによる不正利用</li>
+      <li>発行された共有リンクを不特定多数へ無断配布・再公開する行為</li>
+    </ol>
+
+    <h2>第3条（共有リンクの管理および削除）</h2>
+    <ol>
+      <li>本サービスにより発行された共有リンクおよび関連データは運営者によって管理されており、<strong>運営者の判断により、理由のいかんを問わずいつでも予告なく無効化・削除できるもの</strong>とします。</li>
+      <li>共有リンクの有効期限やダウンロード回数制限は、システムまたは外部ストレージ（storage.to）の仕様により予告なく変更・失効することがあります。</li>
+      <li>権利者または第三者から削除要請・違反通報があった場合、運営者は速やかに該当リンクを削除します。</li>
+    </ol>
+
+    <h2>第4条（サービスの変更・中断・終了）</h2>
+    <p>運営者は、保守点検、外部サービスの仕様変更、障害、その他やむを得ない事情により、予告なく本サービスの全部または一部を変更・中断・終了することができます。</p>
+
+    <h2>第5条（免責事項）</h2>
+    <ol>
+      <li>運営者は、本サービスの完全性、正確性、継続性、特定目的への適合性を保証しません。</li>
+      <li>本サービスの利用または利用不能、リンクの削除・失効、第三者との紛争によってユーザーまたは第三者に生じた損害について、運営者は法令で認められる範囲で一切の責任を負いません。</li>
+    </ol>
+
+    <h2>第6条（規約の変更）</h2>
+    <p>運営者は、必要に応じて本規約を変更できます。変更後の規約は本サービス上に掲載した時点から効力を生じるものとします。</p>
+
+    <h2>第7条（準拠法・お問い合わせ）</h2>
+    <ol>
+      <li>本規約は日本法に準拠し、日本法に従って解釈されます。</li>
+      <li>{contact_html}</li>
+    </ol>
+
+    <div class="meta">
+      <span>最終改定日：2026年12月30日</span>
+      <a href="/">← トップへ戻る</a>
+    </div>
+  </div>
+</body>
+</html>"""
+    return Response(html, mimetype="text/html; charset=utf-8")
 
 
 @app.get("/healthz")

@@ -283,6 +283,31 @@
     .history-item.is-expired {
       opacity: 0.62;
     }
+    .history-item-body {
+      display: flex;
+      gap: 0.65rem;
+      align-items: flex-start;
+    }
+    .history-thumb {
+      width: 84px;
+      height: 48px;
+      object-fit: cover;
+      border-radius: 6px;
+      flex-shrink: 0;
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+    }
+    .history-item-main {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+    }
+    .history-meta {
+      font-size: 0.76rem;
+      color: #94a3b8;
+    }
     .history-item-top {
       display: flex;
       justify-content: space-between;
@@ -845,6 +870,7 @@
     const metaEl = document.getElementById("video-meta");
 
     let currentUrl = "";
+    let currentVideoInfo = null;
 
     function renderVpnBadge(info) {
       if (!info) return;
@@ -995,10 +1021,14 @@
         if (!res.ok) throw new Error(data.error || "情報の取得に失敗しました");
 
         currentUrl = url;
-        thumbEl.src = data.thumbnail || "";
-        titleEl.textContent = data.title || "タイトル不明";
-        metaEl.textContent = `投稿者: ${data.uploader || "不明"} / 長さ: ${formatDuration(data.duration)}`;
-        previewEl.style.display = "block";
+        currentVideoInfo = {
+          url,
+          title: data.title || "タイトル不明",
+          uploader: data.uploader || "不明",
+          duration: data.duration ?? null,
+          thumbnail: data.thumbnail || "",
+        };
+        renderPreviewInfo(currentVideoInfo);
         setStatus("");
       } catch (err) {
         setStatus(err.message, "error");
@@ -1036,7 +1066,7 @@
         const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "ジョブの作成に失敗しました");
 
-        startJobPolling(data.job_id, false);
+        startJobPolling(data.job_id, false, currentVideoInfo);
       } catch (err) {
         progressWrap.style.display = "none";
         setStatus(err.message, "error");
@@ -1046,11 +1076,22 @@
     });
 
     const ACTIVE_JOB_KEY = "ytdl_active_job_id";
+    const ACTIVE_INFO_KEY = "ytdl_active_job_info";
     const HISTORY_KEY = "ytdl_share_history";
     const HISTORY_LIMIT = 10;
     const historyBox = document.getElementById("history-box");
     const historyList = document.getElementById("history-list");
     const historyClearBtn = document.getElementById("history-clear-btn");
+
+    function renderPreviewInfo(info) {
+      if (!info) return;
+      if (info.url) currentUrl = info.url;
+      thumbEl.src = info.thumbnail || "";
+      thumbEl.style.display = info.thumbnail ? "block" : "none";
+      titleEl.textContent = info.title || "タイトル不明";
+      metaEl.textContent = `投稿者: ${info.uploader || "不明"} / 長さ: ${formatDuration(info.duration)}`;
+      previewEl.style.display = "block";
+    }
 
     function saveActiveJobId(id) {
       try {
@@ -1064,6 +1105,22 @@
         return localStorage.getItem(ACTIVE_JOB_KEY) || "";
       } catch (_) {
         return "";
+      }
+    }
+
+    function saveActiveJobInfo(info) {
+      try {
+        if (info) localStorage.setItem(ACTIVE_INFO_KEY, JSON.stringify(info));
+        else localStorage.removeItem(ACTIVE_INFO_KEY);
+      } catch (_) {}
+    }
+
+    function loadActiveJobInfo() {
+      try {
+        const raw = localStorage.getItem(ACTIVE_INFO_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) {
+        return null;
       }
     }
 
@@ -1083,13 +1140,18 @@
       } catch (_) {}
     }
 
-    function addShareHistoryEntry(st) {
+    function addShareHistoryEntry(st, info) {
       if (!st || !st.share_url) return;
+      const meta = info || currentVideoInfo || null;
       const entry = {
         share_url: st.share_url,
         filename: st.filename || "video",
         human_size: st.human_size || "",
         expires_at: st.expires_at || "",
+        title: (meta && meta.title) || "",
+        uploader: (meta && meta.uploader) || "",
+        duration: meta && meta.duration != null ? meta.duration : null,
+        thumbnail: (meta && meta.thumbnail) || "",
         created_at: new Date().toISOString(),
       };
       const items = loadShareHistory().filter((x) => x && x.share_url !== entry.share_url);
@@ -1121,12 +1183,28 @@
         const row = document.createElement("div");
         row.className = `history-item${isExpired ? " is-expired" : ""}`;
 
+        const body = document.createElement("div");
+        body.className = "history-item-body";
+
+        if (item.thumbnail) {
+          const img = document.createElement("img");
+          img.className = "history-thumb";
+          img.src = item.thumbnail;
+          img.alt = "";
+          img.loading = "lazy";
+          body.appendChild(img);
+        }
+
+        const main = document.createElement("div");
+        main.className = "history-item-main";
+
         const top = document.createElement("div");
         top.className = "history-item-top";
 
         const nameEl = document.createElement("span");
         nameEl.className = "history-name";
-        nameEl.textContent = `${item.filename}${item.human_size ? ` (${item.human_size})` : ""}`;
+        const displayTitle = item.title || item.filename;
+        nameEl.textContent = `${displayTitle}${item.human_size ? ` (${item.human_size})` : ""}`;
         top.appendChild(nameEl);
 
         const expInfo = formatExpiryInfo(item.expires_at);
@@ -1136,7 +1214,18 @@
           expEl.textContent = `期限: ${expInfo.abs}${expInfo.rel}`;
           top.appendChild(expEl);
         }
-        row.appendChild(top);
+        main.appendChild(top);
+
+        const metaParts = [];
+        if (item.uploader) metaParts.push(item.uploader);
+        if (item.duration != null) metaParts.push(formatDuration(item.duration));
+        if (item.title && item.filename) metaParts.push(item.filename);
+        if (metaParts.length > 0) {
+          const metaEl = document.createElement("div");
+          metaEl.className = "history-meta";
+          metaEl.textContent = metaParts.join(" / ");
+          main.appendChild(metaEl);
+        }
 
         const actions = document.createElement("div");
         actions.className = "history-item-actions";
@@ -1172,7 +1261,9 @@
         delBtnEl.addEventListener("click", () => removeShareHistoryEntry(item.share_url));
         actions.appendChild(delBtnEl);
 
-        row.appendChild(actions);
+        main.appendChild(actions);
+        body.appendChild(main);
+        row.appendChild(body);
         historyList.appendChild(row);
       }
     }
@@ -1208,11 +1299,17 @@
       shareBox.style.display = "block";
     }
 
-    function startJobPolling(jobId, isResume) {
+    function startJobPolling(jobId, isResume, jobInfo) {
       if (!jobId) return;
       if (pollTimer) clearInterval(pollTimer);
       currentJobId = jobId;
       saveActiveJobId(jobId);
+      const activeInfo = jobInfo || (isResume ? loadActiveJobInfo() : currentVideoInfo) || null;
+      if (activeInfo) {
+        currentVideoInfo = activeInfo;
+        saveActiveJobInfo(activeInfo);
+        if (isResume) renderPreviewInfo(activeInfo);
+      }
       cancelBtn.disabled = false;
       downloadBtn.disabled = true;
       fetchBtn.disabled = true;
@@ -1248,12 +1345,13 @@
             pollTimer = null;
             currentJobId = "";
             saveActiveJobId("");
+            saveActiveJobInfo(null);
             progressFill.style.width = "100%";
             progressLabel.textContent = "完了";
             progressStats.textContent = "";
 
             renderShareBox(st);
-            addShareHistoryEntry(st);
+            addShareHistoryEntry(st, activeInfo);
 
             downloadBtn.disabled = false;
             fetchBtn.disabled = false;
@@ -1262,6 +1360,7 @@
             pollTimer = null;
             currentJobId = "";
             saveActiveJobId("");
+            saveActiveJobInfo(null);
             progressWrap.style.display = "none";
             setStatus(st.error || "処理をキャンセルしました。", "info");
             downloadBtn.disabled = false;
@@ -1272,6 +1371,7 @@
             pollTimer = null;
             currentJobId = "";
             saveActiveJobId("");
+            saveActiveJobInfo(null);
             progressWrap.style.display = "none";
             setStatus(st.error || "処理に失敗しました", "error");
             downloadBtn.disabled = false;
@@ -1288,6 +1388,7 @@
           pollTimer = null;
           currentJobId = "";
           saveActiveJobId("");
+          saveActiveJobInfo(null);
           progressWrap.style.display = "none";
           if (isResume && notFound) {
             setStatus("前回のジョブは既に終了しているか見つかりませんでした。", "info");
@@ -1306,7 +1407,7 @@
     renderShareHistory();
     const savedActiveJobId = loadActiveJobId();
     if (savedActiveJobId) {
-      startJobPolling(savedActiveJobId, true);
+      startJobPolling(savedActiveJobId, true, loadActiveJobInfo());
     }
   </script>
 </body>

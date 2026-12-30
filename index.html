@@ -229,6 +229,96 @@
       color: #cbd5e1;
       margin-left: 0.35rem;
     }
+    .history-box {
+      display: none;
+      margin-top: 1.15rem;
+      padding: 0.95rem 1.05rem;
+      border-radius: var(--radius-sm);
+      background: rgba(15, 23, 42, 0.42);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .history-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.65rem;
+    }
+    .history-title {
+      font-size: 0.85rem;
+      font-weight: 700;
+      color: #cbd5e1;
+    }
+    .btn-mini {
+      padding: 0.28rem 0.6rem;
+      font-size: 0.76rem;
+      border-radius: 6px;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      background: rgba(30, 41, 59, 0.75);
+      color: #e2e8f0;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-mini:hover {
+      background: rgba(51, 65, 85, 0.9);
+    }
+    .btn-mini-danger {
+      border-color: rgba(248, 113, 113, 0.35);
+      color: #fca5a5;
+    }
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+    .history-item {
+      padding: 0.65rem 0.78rem;
+      border-radius: 8px;
+      background: rgba(30, 41, 59, 0.48);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+    .history-item.is-expired {
+      opacity: 0.62;
+    }
+    .history-item-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .history-name {
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: #f1f5f9;
+      word-break: break-word;
+    }
+    .history-expiry {
+      font-size: 0.76rem;
+      color: #94a3b8;
+    }
+    .history-expiry.is-expired {
+      color: #fca5a5;
+    }
+    .history-item-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+    }
+    .history-link {
+      color: #38bdf8;
+      font-size: 0.8rem;
+      word-break: break-all;
+      flex: 1 1 200px;
+      text-decoration: none;
+    }
+    .history-link:hover {
+      text-decoration: underline;
+    }
     .share-link {
       color: #38bdf8;
       word-break: break-all;
@@ -504,6 +594,14 @@
             <button id="cancel-btn" class="btn-cancel" type="button">キャンセル</button>
           </span>
         </div>
+      </div>
+
+      <div id="history-box" class="history-box">
+        <div class="history-header">
+          <span class="history-title">最近の共有リンク（このブラウザのみ保存）</span>
+          <button id="history-clear-btn" class="btn-mini btn-mini-danger" type="button">履歴を消す</button>
+        </div>
+        <div id="history-list" class="history-list"></div>
       </div>
 
       <div id="preview" class="preview">
@@ -938,91 +1036,7 @@
         const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "ジョブの作成に失敗しました");
 
-        const jobId = data.job_id;
-        currentJobId = jobId;
-        cancelBtn.disabled = false;
-
-        let pollErrors = 0;
-        pollTimer = setInterval(async () => {
-          try {
-            const stRes = await fetch(`/api/status/${jobId}`);
-            const st = await parseJsonSafe(stRes);
-            if (!stRes.ok) throw new Error(st.error || "状態取得エラー");
-            pollErrors = 0;
-
-            progressFill.style.width = `${Math.min(100, st.progress || 0)}%`;
-
-            if (st.status === "queued") {
-              progressLabel.textContent = "待機中...";
-            } else if (st.status === "downloading") {
-              progressLabel.textContent = `ダウンロード中 (${(st.progress || 0).toFixed(1)}%)`;
-              progressStats.textContent = [st.speed, st.eta ? `残り ${st.eta}` : ""].filter(Boolean).join(" / ");
-            } else if (st.status === "processing") {
-              progressLabel.textContent = "変換・結合処理中...";
-              progressStats.textContent = "";
-            } else if (st.status === "uploading") {
-              progressLabel.textContent = `storage.to へアップロード中 (${(st.progress || 0).toFixed(1)}%)`;
-              progressStats.textContent = st.speed || "";
-            } else if (st.status === "done") {
-              clearInterval(pollTimer);
-              currentJobId = "";
-              progressFill.style.width = "100%";
-              progressLabel.textContent = "完了";
-              progressStats.textContent = "";
-
-              shareMeta.textContent = `アップロード完了: ${st.filename}${st.human_size ? ` (${st.human_size})` : ""}`;
-              const expInfo = formatExpiryInfo(st.expires_at);
-              if (expInfo) {
-                shareExpiry.textContent = "";
-                const label = document.createElement("strong");
-                label.textContent = "有効期限: ";
-                shareExpiry.appendChild(label);
-                shareExpiry.appendChild(document.createTextNode(expInfo.abs));
-                if (expInfo.rel) {
-                  const relSpan = document.createElement("span");
-                  relSpan.className = "expiry-rel";
-                  relSpan.textContent = expInfo.rel;
-                  shareExpiry.appendChild(relSpan);
-                }
-                shareExpiry.style.display = "block";
-              } else {
-                shareExpiry.style.display = "none";
-              }
-              shareLink.href = st.share_url;
-              shareLink.textContent = st.share_url;
-              shareBox.style.display = "block";
-
-              downloadBtn.disabled = false;
-              fetchBtn.disabled = false;
-            } else if (st.status === "cancelled") {
-              clearInterval(pollTimer);
-              currentJobId = "";
-              progressWrap.style.display = "none";
-              setStatus(st.error || "処理をキャンセルしました。", "info");
-              downloadBtn.disabled = false;
-              fetchBtn.disabled = false;
-              loadVpns();
-            } else if (st.status === "error") {
-              clearInterval(pollTimer);
-              currentJobId = "";
-              progressWrap.style.display = "none";
-              setStatus(st.error || "処理に失敗しました", "error");
-              downloadBtn.disabled = false;
-              fetchBtn.disabled = false;
-            }
-          } catch (pollErr) {
-            pollErrors += 1;
-            if (pollErrors <= 10 && !/見つかりません/.test(pollErr.message || "")) {
-              progressStats.textContent = `通信再試行中 (${pollErrors}/10)...`;
-              return;
-            }
-            clearInterval(pollTimer);
-            currentJobId = "";
-            setStatus(pollErr.message, "error");
-            downloadBtn.disabled = false;
-            fetchBtn.disabled = false;
-          }
-        }, 1000);
+        startJobPolling(data.job_id, false);
       } catch (err) {
         progressWrap.style.display = "none";
         setStatus(err.message, "error");
@@ -1030,6 +1044,270 @@
         fetchBtn.disabled = false;
       }
     });
+
+    const ACTIVE_JOB_KEY = "ytdl_active_job_id";
+    const HISTORY_KEY = "ytdl_share_history";
+    const HISTORY_LIMIT = 10;
+    const historyBox = document.getElementById("history-box");
+    const historyList = document.getElementById("history-list");
+    const historyClearBtn = document.getElementById("history-clear-btn");
+
+    function saveActiveJobId(id) {
+      try {
+        if (id) localStorage.setItem(ACTIVE_JOB_KEY, id);
+        else localStorage.removeItem(ACTIVE_JOB_KEY);
+      } catch (_) {}
+    }
+
+    function loadActiveJobId() {
+      try {
+        return localStorage.getItem(ACTIVE_JOB_KEY) || "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function loadShareHistory() {
+      try {
+        const raw = localStorage.getItem(HISTORY_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function saveShareHistory(items) {
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, HISTORY_LIMIT)));
+      } catch (_) {}
+    }
+
+    function addShareHistoryEntry(st) {
+      if (!st || !st.share_url) return;
+      const entry = {
+        share_url: st.share_url,
+        filename: st.filename || "video",
+        human_size: st.human_size || "",
+        expires_at: st.expires_at || "",
+        created_at: new Date().toISOString(),
+      };
+      const items = loadShareHistory().filter((x) => x && x.share_url !== entry.share_url);
+      items.unshift(entry);
+      saveShareHistory(items);
+      renderShareHistory();
+    }
+
+    function removeShareHistoryEntry(url) {
+      const items = loadShareHistory().filter((x) => x && x.share_url !== url);
+      saveShareHistory(items);
+      renderShareHistory();
+    }
+
+    function renderShareHistory() {
+      if (!historyBox || !historyList) return;
+      const items = loadShareHistory().filter((x) => x && x.share_url);
+      historyList.textContent = "";
+      if (items.length === 0) {
+        historyBox.style.display = "none";
+        return;
+      }
+      historyBox.style.display = "block";
+      const nowMs = Date.now();
+      for (const item of items) {
+        const expMs = item.expires_at ? Date.parse(item.expires_at) : NaN;
+        const isExpired = !Number.isNaN(expMs) && expMs <= nowMs;
+
+        const row = document.createElement("div");
+        row.className = `history-item${isExpired ? " is-expired" : ""}`;
+
+        const top = document.createElement("div");
+        top.className = "history-item-top";
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "history-name";
+        nameEl.textContent = `${item.filename}${item.human_size ? ` (${item.human_size})` : ""}`;
+        top.appendChild(nameEl);
+
+        const expInfo = formatExpiryInfo(item.expires_at);
+        if (expInfo) {
+          const expEl = document.createElement("span");
+          expEl.className = `history-expiry${isExpired ? " is-expired" : ""}`;
+          expEl.textContent = `期限: ${expInfo.abs}${expInfo.rel}`;
+          top.appendChild(expEl);
+        }
+        row.appendChild(top);
+
+        const actions = document.createElement("div");
+        actions.className = "history-item-actions";
+
+        const linkEl = document.createElement("a");
+        linkEl.className = "history-link";
+        linkEl.href = item.share_url;
+        linkEl.target = "_blank";
+        linkEl.rel = "noopener noreferrer";
+        linkEl.textContent = item.share_url;
+        actions.appendChild(linkEl);
+
+        const copyBtnEl = document.createElement("button");
+        copyBtnEl.type = "button";
+        copyBtnEl.className = "btn-mini";
+        copyBtnEl.textContent = "コピー";
+        copyBtnEl.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(item.share_url);
+            copyBtnEl.textContent = "コピー済";
+            setTimeout(() => { copyBtnEl.textContent = "コピー"; }, 1200);
+          } catch (_) {
+            copyBtnEl.textContent = "失敗";
+            setTimeout(() => { copyBtnEl.textContent = "コピー"; }, 1200);
+          }
+        });
+        actions.appendChild(copyBtnEl);
+
+        const delBtnEl = document.createElement("button");
+        delBtnEl.type = "button";
+        delBtnEl.className = "btn-mini btn-mini-danger";
+        delBtnEl.textContent = "削除";
+        delBtnEl.addEventListener("click", () => removeShareHistoryEntry(item.share_url));
+        actions.appendChild(delBtnEl);
+
+        row.appendChild(actions);
+        historyList.appendChild(row);
+      }
+    }
+
+    if (historyClearBtn) {
+      historyClearBtn.addEventListener("click", () => {
+        saveShareHistory([]);
+        renderShareHistory();
+      });
+    }
+
+    function renderShareBox(st) {
+      shareMeta.textContent = `アップロード完了: ${st.filename}${st.human_size ? ` (${st.human_size})` : ""}`;
+      const expInfo = formatExpiryInfo(st.expires_at);
+      if (expInfo) {
+        shareExpiry.textContent = "";
+        const label = document.createElement("strong");
+        label.textContent = "有効期限: ";
+        shareExpiry.appendChild(label);
+        shareExpiry.appendChild(document.createTextNode(expInfo.abs));
+        if (expInfo.rel) {
+          const relSpan = document.createElement("span");
+          relSpan.className = "expiry-rel";
+          relSpan.textContent = expInfo.rel;
+          shareExpiry.appendChild(relSpan);
+        }
+        shareExpiry.style.display = "block";
+      } else {
+        shareExpiry.style.display = "none";
+      }
+      shareLink.href = st.share_url;
+      shareLink.textContent = st.share_url;
+      shareBox.style.display = "block";
+    }
+
+    function startJobPolling(jobId, isResume) {
+      if (!jobId) return;
+      if (pollTimer) clearInterval(pollTimer);
+      currentJobId = jobId;
+      saveActiveJobId(jobId);
+      cancelBtn.disabled = false;
+      downloadBtn.disabled = true;
+      fetchBtn.disabled = true;
+      progressWrap.style.display = "block";
+      if (isResume) {
+        progressLabel.textContent = "前回のジョブに再接続中...";
+        progressStats.textContent = "";
+      }
+
+      let pollErrors = 0;
+      const pollOnce = async () => {
+        try {
+          const stRes = await fetch(`/api/status/${jobId}`);
+          const st = await parseJsonSafe(stRes);
+          if (!stRes.ok) throw new Error(st.error || "状態取得エラー");
+          pollErrors = 0;
+
+          progressFill.style.width = `${Math.min(100, st.progress || 0)}%`;
+
+          if (st.status === "queued") {
+            progressLabel.textContent = "待機中...";
+          } else if (st.status === "downloading") {
+            progressLabel.textContent = `ダウンロード中 (${(st.progress || 0).toFixed(1)}%)`;
+            progressStats.textContent = [st.speed, st.eta ? `残り ${st.eta}` : ""].filter(Boolean).join(" / ");
+          } else if (st.status === "processing") {
+            progressLabel.textContent = "変換・結合処理中...";
+            progressStats.textContent = "";
+          } else if (st.status === "uploading") {
+            progressLabel.textContent = `storage.to へアップロード中 (${(st.progress || 0).toFixed(1)}%)`;
+            progressStats.textContent = st.speed || "";
+          } else if (st.status === "done") {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            currentJobId = "";
+            saveActiveJobId("");
+            progressFill.style.width = "100%";
+            progressLabel.textContent = "完了";
+            progressStats.textContent = "";
+
+            renderShareBox(st);
+            addShareHistoryEntry(st);
+
+            downloadBtn.disabled = false;
+            fetchBtn.disabled = false;
+          } else if (st.status === "cancelled") {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            currentJobId = "";
+            saveActiveJobId("");
+            progressWrap.style.display = "none";
+            setStatus(st.error || "処理をキャンセルしました。", "info");
+            downloadBtn.disabled = false;
+            fetchBtn.disabled = false;
+            loadVpns();
+          } else if (st.status === "error") {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            currentJobId = "";
+            saveActiveJobId("");
+            progressWrap.style.display = "none";
+            setStatus(st.error || "処理に失敗しました", "error");
+            downloadBtn.disabled = false;
+            fetchBtn.disabled = false;
+          }
+        } catch (pollErr) {
+          pollErrors += 1;
+          const notFound = /見つかりません|404/.test(pollErr.message || "");
+          if (pollErrors <= 10 && !notFound) {
+            progressStats.textContent = `通信再試行中 (${pollErrors}/10)...`;
+            return;
+          }
+          clearInterval(pollTimer);
+          pollTimer = null;
+          currentJobId = "";
+          saveActiveJobId("");
+          progressWrap.style.display = "none";
+          if (isResume && notFound) {
+            setStatus("前回のジョブは既に終了しているか見つかりませんでした。", "info");
+          } else {
+            setStatus(pollErr.message, "error");
+          }
+          downloadBtn.disabled = false;
+          fetchBtn.disabled = false;
+        }
+      };
+
+      pollOnce();
+      pollTimer = setInterval(pollOnce, 1000);
+    }
+
+    renderShareHistory();
+    const savedActiveJobId = loadActiveJobId();
+    if (savedActiveJobId) {
+      startJobPolling(savedActiveJobId, true);
+    }
   </script>
 </body>
 </html>

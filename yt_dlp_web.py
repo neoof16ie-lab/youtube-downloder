@@ -1975,9 +1975,16 @@ def upload_to_storage_to(
     return file_info
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text) -> str:
+    return _ANSI_RE.sub("", str(text or "")).strip()
+
+
 def _summarize_user_error(exc, prefix: str = "処理に失敗しました") -> str:
     """生の例外・ANSIコード・長文エラーを隠し、利用者向けの簡潔な日本語に要約する。"""
-    raw = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(exc or "")).strip()
+    raw = _strip_ansi(exc)
     low = raw.lower()
 
     if any(k in raw for k in ("終了時刻", "時刻形式", "区間切り抜き", "ダウンロード後のファイルが見つかりません", "不正なフォーマット")):
@@ -2122,8 +2129,8 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start
                 downloaded = d.get("downloaded_bytes") or 0
                 if total > 0:
                     j.progress = round((downloaded / total) * 100, 1)
-                j.speed = d.get("_speed_str", "").strip()
-                j.eta = d.get("_eta_str", "").strip()
+                j.speed = _strip_ansi(d.get("_speed_str", ""))
+                j.eta = _strip_ansi(d.get("_eta_str", ""))
 
                 spd = d.get("speed")
                 if spd is not None and (now_m - dl_started_at) >= 10.0:
@@ -2145,6 +2152,7 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start
     ydl_opts: dict = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "noplaylist": True,
         "socket_timeout": 30,
         "concurrent_fragment_downloads": int(os.environ.get("CONCURRENT_FRAGMENTS", "12")),
@@ -3050,6 +3058,7 @@ def get_video_info():
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": 20,

@@ -1947,10 +1947,15 @@ def upload_to_storage_to(
         proxies=proxies,
         timeout=(15, 30),
     )
+    print(
+        f"[{tag}] storage.to expiry={expiry_days} status={expiry_resp.status_code} body={expiry_resp.text[:250]}",
+        flush=True,
+    )
     if expiry_resp.ok:
         exp_data = safe_json(expiry_resp)
-        if exp_data.get("file", {}).get("expires_at"):
-            file_info["expires_at"] = exp_data["file"]["expires_at"]
+        new_expires = (exp_data.get("file") or {}).get("expires_at") or exp_data.get("expires_at")
+        if new_expires:
+            file_info["expires_at"] = new_expires
 
     if STORAGE_MAX_DOWNLOADS > 0:
         md_resp = requests.post(

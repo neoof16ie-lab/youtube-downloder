@@ -2149,18 +2149,30 @@ def run_download_job(job_id: str, url: str, preset: str, vpn_id: str = "", start
                 j.progress = 99.0
 
     outtmpl = str(DOWNLOAD_DIR / f"{job_id}_%(id)s.%(ext)s")
+    def _env_int(name: str, default: int) -> int:
+        try:
+            return max(0, int(os.environ.get(name, str(default)).strip()))
+        except ValueError:
+            return default
+
     ydl_opts: dict = {
         "quiet": True,
         "no_warnings": True,
         "no_color": True,
         "noplaylist": True,
         "socket_timeout": 30,
-        "concurrent_fragment_downloads": int(os.environ.get("CONCURRENT_FRAGMENTS", "12")),
+        "concurrent_fragment_downloads": max(1, _env_int("CONCURRENT_FRAGMENTS", 12)),
         "outtmpl": outtmpl,
         "max_filesize": MAX_FILESIZE_MB * 1024 * 1024,
         "progress_hooks": [progress_hook],
     }
-    ffmpeg_threads = max(1, int(os.environ.get("FFMPEG_THREADS", "3")))
+    buffer_kb = _env_int("YTDLP_BUFFER_KB", 1024)
+    if buffer_kb > 0:
+        ydl_opts["buffersize"] = buffer_kb * 1024
+    http_chunk_mb = _env_int("YTDLP_HTTP_CHUNK_MB", 10)
+    if http_chunk_mb > 0:
+        ydl_opts["http_chunk_size"] = http_chunk_mb * 1024 * 1024
+    ffmpeg_threads = max(1, _env_int("FFMPEG_THREADS", 3))
     ydl_opts["postprocessor_args"] = {"ffmpeg": ["-threads", str(ffmpeg_threads)]}
     apply_proxy_if_needed(ydl_opts, url, vpn_id)
 
